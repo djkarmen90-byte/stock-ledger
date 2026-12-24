@@ -1,27 +1,54 @@
-// 영화 매트릭스처럼 좌우 반전된 반각 가타카나와 숫자가 비처럼 내려오는 배경. 배터리를 아끼려고 천천히 그리고, 앱이 안 보이면 멈춥니다.
+// 영화 매트릭스의 컴퓨터 화면처럼, 좌우 반전된 반각 가타카나와 숫자가 거친 도트로 내려오는 배경.
+// 배터리를 아끼려고 천천히 그리고, 앱이 안 보이면 멈춥니다.
 const GLYPHS = [...'ｦｱｳｴｵｶｷｹｺｻｼｽｾｿﾀﾂﾃﾅﾆﾇﾈﾊﾋﾎﾏﾐﾑﾒﾓﾔﾕﾗﾘﾜｱｳｶｷｹｻｼｽｾﾀﾂﾃﾅﾆﾈﾊﾋﾎﾏﾐﾒﾓﾗﾘﾜ012345789Z:.=*+<>"'];
 const FONT = "'Hiragino Kaku Gothic ProN', 'Yu Gothic', 'Noto Sans JP', 'Noto Sans CJK JP', monospace"; // Pretendard에는 가타카나가 없다.
-const SIZE = 17, COLUMN = 13, FRAME = 70; // 글자 높이와 줄 간격(px), 한 칸 내려가는 간격(ms)
+const DOT = 1.5, CELL_W = 9, CELL_H = 12, FRAME = 70; // 점 하나의 크기(px), 글자 한 칸의 점 개수, 한 칸 내려가는 간격(ms)
+const COLORS = ['#dcffe8', '#3dff8b', '#00d95a', '#00a344', '#006e2e', '#00401b']; // 맨 앞 글자부터 꼬리까지, 계단처럼 끊어지는 밝기
 const canvas = document.querySelector('#matrix'), ctx = canvas.getContext('2d');
 const calm = matchMedia('(prefers-reduced-motion: reduce)');
-const pick = () => GLYPHS[Math.floor(Math.random() * GLYPHS.length)];
+const pick = () => Math.floor(Math.random() * GLYPHS.length);
 let drops = [], rows = 0, width = 0, height = 0, last = 0, timer = 0;
+
+// 글자를 크게 그린 뒤 점으로 줄여 도트 글자로 만든다. 색마다 한 줄씩 미리 그려 두고 복사해서 쓴다.
+const atlas = (() => {
+  const big = 6, src = document.createElement('canvas'), out = document.createElement('canvas');
+  src.width = CELL_W * big * GLYPHS.length;
+  src.height = CELL_H * big;
+  const s = src.getContext('2d', { willReadFrequently: true });
+  s.font = `600 ${CELL_H * big * 0.92}px ${FONT}`;
+  s.textAlign = 'center';
+  s.textBaseline = 'middle';
+  GLYPHS.forEach((g, i) => {
+    s.save();
+    s.translate((i + 0.5) * CELL_W * big, src.height / 2);
+    s.scale(-1, 1); // 거울처럼 좌우를 뒤집는다.
+    s.fillText(g, 0, 0, (CELL_W - 1) * big);
+    s.restore();
+  });
+  const pixels = s.getImageData(0, 0, src.width, src.height).data;
+  out.width = CELL_W * GLYPHS.length;
+  out.height = CELL_H * COLORS.length;
+  const o = out.getContext('2d');
+  for (let y = 0; y < CELL_H; y++) for (let x = 0; x < out.width; x++) {
+    let ink = 0;
+    for (let dy = 0; dy < big; dy++) for (let dx = 0; dx < big; dx++) ink += pixels[((y * big + dy) * src.width + x * big + dx) * 4 + 3];
+    if (ink / (big * big * 255) < 0.4) continue;
+    COLORS.forEach((color, row) => { o.fillStyle = color; o.fillRect(x, row * CELL_H + y, 1, 1); });
+  }
+  return out;
+})();
 
 const newDrop = (row) => ({ row, speed: Math.random() < 0.35 ? 1 : 0.5, length: 8 + Math.floor(Math.random() * 16), trail: [] });
 
 function resize() {
   // 폰에서 주소창이 접히며 높이만 조금 바뀔 때는 처음부터 다시 그리지 않는다.
   if (innerWidth === width && innerHeight <= height) return;
-  const scale = Math.min(devicePixelRatio || 1, 2);
   width = innerWidth;
   height = innerHeight;
-  canvas.width = width * scale;
-  canvas.height = height * scale;
-  ctx.setTransform(-scale, 0, 0, scale, canvas.width, 0); // 글자가 거울처럼 뒤집혀 보이게 좌우를 뒤집어 그린다.
-  ctx.font = `600 ${SIZE}px ${FONT}`;
-  ctx.textAlign = 'center';
-  rows = Math.ceil(height / SIZE);
-  drops = Array.from({ length: Math.ceil(width / COLUMN) }, () => newDrop(Math.floor(Math.random() * rows * 1.6) - rows * 0.6));
+  canvas.width = Math.ceil(width / DOT);
+  canvas.height = Math.ceil(height / DOT);
+  rows = Math.ceil(canvas.height / CELL_H);
+  drops = Array.from({ length: Math.ceil(canvas.width / CELL_W) }, () => newDrop(Math.floor(Math.random() * rows * 1.6) - rows * 0.6));
   for (const d of drops) for (let i = 0; i < d.length; i++) d.trail.push(pick());
   draw();
 }
@@ -40,12 +67,12 @@ function step() {
 }
 
 function draw() {
-  ctx.clearRect(0, 0, width, height);
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
   drops.forEach((d, i) => d.trail.forEach((g, k) => {
-    const y = (Math.floor(d.row) - k + 1) * SIZE;
-    if (y < 0 || y > height + SIZE) return;
-    ctx.fillStyle = k === 0 ? '#d8ffe4' : `rgba(0, 255, 102, ${(0.85 * (1 - k / d.length)).toFixed(2)})`;
-    ctx.fillText(g, i * COLUMN + COLUMN / 2, y);
+    const row = Math.floor(d.row) - k;
+    if (row < 0 || row > rows) return;
+    const shade = k === 0 ? 0 : 1 + Math.floor((k - 1) / d.length * (COLORS.length - 1));
+    ctx.drawImage(atlas, g * CELL_W, shade * CELL_H, CELL_W, CELL_H, i * CELL_W, row * CELL_H, CELL_W, CELL_H);
   }));
 }
 
