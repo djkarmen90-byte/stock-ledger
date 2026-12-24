@@ -1,4 +1,6 @@
-import { LedgerError, account, maxBuyable, open, parseBackup, toWon, trade } from './ledger.js';
+import {
+  LedgerError, account, available, cancelOrder, daysAfter, fillOrders, maxBuyable, open, orders, parseBackup, placeOrder, removeOldTrade, toWon,
+} from './ledger.js';
 import { parseHoldings, putHolding, valueHolding } from './real.js';
 
 const KEY = 'stock-ledger';
@@ -57,23 +59,26 @@ function notice(text, warn = false) {
 }
 
 // ---- 종가
+async function getJson(name) {
+  try {
+    const r = await fetch(`data/${name}.json`, { cache: 'no-cache' });
+    return r.ok ? await r.json() : null;
+  } catch { return null; }
+}
+
 async function loadPrices() {
   await Promise.all(['kr', 'kr_etf', 'us', 'fx'].map(async (name) => {
-    try {
-      const r = await fetch(`data/${name}.json`, { cache: 'no-cache' });
-      if (!r.ok) return;
-      const json = await r.json();
-      state.data[name] = json;
-    } catch { /* 이미 받은 종가가 있으면 계속 쓴다. */ }
+    state.data[name] = await getJson(name) ?? state.data[name]; // 못 받으면 이미 받은 종가를 계속 쓴다.
   }));
-  state.books = { KR: toBook(state.data.kr, state.data.kr_etf), US: toBook(state.data.us) };
+  state.books = { KR: toBook('kr', 'kr_etf'), US: toBook('us') };
   state.loaded = true;
 }
 
-// 종목 코드 → { name, price, day }. 시가총액 순서가 유지되도록 객체 대신 Map을 쓴다.
+// 종목 코드 → { name, price, day, source }. 시가총액 순서가 유지되도록 객체 대신 Map을 쓴다.
 // (객체는 숫자 모양 코드를 앞으로 옮긴다)
-function toBook(...files) {
-  const all = files.filter(Boolean).flatMap((f) => f.stocks.map(([code, name, price]) => [code, { name, price, day: f.day }]));
+function toBook(...sources) {
+  const all = sources.filter((s) => state.data[s]).flatMap((source) => state.data[source].stocks.map(([code, name, price]) =>
+    [code, { name, price, day: state.data[source].day, source }]));
   return all.length ? new Map(all) : null;
 }
 
@@ -84,6 +89,56 @@ function quote(code, market) {
   const fx = market === 'US' ? state.data.fx?.rate : 1;
   return stock && fx ? { day: stock.day, price: stock.price, fx } : null;
 }
+
+// 대기 중인 주문을 주문 뒤 처음 나온 종가로 체결한다.
+async function settle() {
+  const waiting = orders(load() ?? {});
+  if (!waiting.length) return [];
+  const [index, rates] = await Promise.all([getJson('history/index'), getJson('history/fx')]);
+  if (!index || !rates) return [];
+  const books = {}, fills = [];
+  for (const o of waiting) {
+    for (const day of daysAfter(o, index[o.source] ?? [])) {
+      const path = `history/${o.source}/${day}`;
+      const prices = books[path] ??= await getJson(path);
+      if (!prices) break; // 받지 못한 날을 건너뛰면 다른 날 종가로 체결되므로 다음에 다시 한다.
+      const fx = o.market === 'US' ? rates[Object.keys(rates).filter((d) => d < day).sort().at(-1)] : 1;
+      if (!prices[o.code] || !fx) continue;
+      fills.push({ id: o.id, day, price: prices[o.code], fx });
+      break;
+    }
+  }
+  if (!fills.length) return [];
+  const { ledger, results } = fillOrders(load(), fills); // 받는 사이에 취소한 주문은 여기서 걸러진다.
+  save(ledger);
+  return results;
+}
+
+function showResults(results) {
+  if (!results.length) return;
+  notice(results.map(({ order: o, qty, price }) => {
+    if (!qty) return `${o.name} 주문은 현금이 부족해서 취소됐어요.`;
+    const less = qty < o.qty ? ` (현금이 모자라 ${num(o.qty)}주 중 ${num(qty)}주만)` : '';
+    return `${o.name} ${num(qty)}주를 ${money(price, o.market)}에 ${o.side === 'buy' ? '샀어요' : '팔았어요'}${less}.`;
+  }).join(' '));
+}
+
+// 지금 주문하면 체결될 장 마감일 (그 나라 날짜). 휴장일은 알 수 없어 화면에서 따로 안내한다.
+const MARKETS = { KR: ['Asia/Seoul', 15 * 60 + 30], US: ['America/New_York', 16 * 60] };
+function nextClose(market, now = new Date()) {
+  const [zone, close] = MARKETS[market];
+  const [date, time] = now.toLocaleString('sv-SE', { timeZone: zone }).split(' ');
+  const [h, m] = time.split(':').map(Number), d = new Date(`${date}T00:00:00Z`);
+  if (h * 60 + m >= close) d.setUTCDate(d.getUTCDate() + 1);
+  while ([0, 6].includes(d.getUTCDay())) d.setUTCDate(d.getUTCDate() + 1);
+  return d.toISOString().slice(0, 10);
+}
+const closeLabel = (market, at) => `${market === 'US' ? '미국 ' : ''}${dayLabel(nextClose(market, at))} 장 마감 종가`;
+
+const waitingCards = (ledger) => orders(ledger).map((o) => `<section class="card">
+    <div class="row"><b>${esc(o.name)}</b><b class="${o.side === 'buy' ? 'up' : 'down'}">${num(o.qty)}주 ${o.side === 'buy' ? '사기' : '팔기'}</b></div>
+    <div class="row foot"><span class="sub">${closeLabel(o.market, new Date(o.at))}로 체결 예정<br>(휴장일이면 다음 거래일) · 예상 ${won(o.estimate)}</span>
+      <button class="small" data-cancel="${o.id}" aria-label="${esc(o.name)} 주문 취소">취소</button></div></section>`).join('');
 
 const valueOf = (h) => {
   const q = quote(h.code, h.market) ?? { price: h.lastPrice, fx: h.lastFx };
@@ -186,11 +241,12 @@ function homeView(acc) {
   if (localStorage.getItem(VIEW_KEY) === 'real') { realView(); return; }
   const holdings = [...acc.holdings.values()].sort((a, b) => valueOf(b) - valueOf(a));
   const stock = holdings.reduce((sum, h) => sum + valueOf(h), 0);
-  const total = acc.cash + stock;
+  const total = acc.cash + stock, ledger = load(), free = available(ledger).cash;
   const row = summaryRow;
   main.innerHTML = `${viewSwitch('mock')}<section class="card"><p class="sub">총자산</p><p class="total">${won(total)}</p>
     <p>${change(total - acc.start, acc.start)}</p>
-    <div class="rows">${row('현금', won(acc.cash))}${row('주식', won(stock))}${row('팔아서 확정한 손익', signed(acc.realized))}${row('시작 금액', won(acc.start))}</div></section>
+    <div class="rows">${row('현금', won(acc.cash))}${acc.cash > free ? row('주문에 묶인 현금(예상)', won(acc.cash - free)) : ''}${row('주식', won(stock))}${row('팔아서 확정한 손익', signed(acc.realized))}${row('시작 금액', won(acc.start))}</div></section>
+    ${orders(ledger).length ? `<h2>대기 중인 주문</h2>${waitingCards(ledger)}` : ''}
     <h2>보유 종목</h2>
     ${holdings.map((h) => {
       const q = quote(h.code, h.market), value = valueOf(h);
@@ -226,15 +282,15 @@ function sellView(acc) {
   orderForm('sell');
 }
 
-// 지금 화면에서 사거나 팔려는 종목 정보. 가격은 화면에 보여 준 것(state.shown)을 끝까지 쓴다.
+// 지금 화면에서 주문하려는 종목 정보. 예상 금액은 화면에 보여 준 종가(state.shown)로 계산한다.
 function current(side) {
-  const acc = account(load());
+  const ledger = load(), acc = account(ledger), free = available(ledger), q = state.shown;
   if (side === 'buy') {
-    const code = state.buyCode, q = state.shown;
-    return { acc, code, market: state.market, name: book(state.market).get(code).name, q, most: q ? maxBuyable(acc.cash, q.price, q.fx) : 0 };
+    const code = state.buyCode, { name, source } = book(state.market).get(code);
+    return { free, code, market: state.market, name, source, q, most: q ? maxBuyable(free.cash, q.price, q.fx) : 0 };
   }
   const h = acc.holdings.get(state.sellCode);
-  return { acc, h, code: h.code, market: h.market, name: h.name, q: state.shown, most: h.qty };
+  return { free, h, code: h.code, market: h.market, name: h.name, source: book(h.market)?.get(h.code)?.source, q, most: free.qty(h.code) };
 }
 
 function orderForm(side) {
@@ -246,37 +302,44 @@ function orderForm(side) {
     return;
   }
   const line = `<p>${basisOf(c.q, c.market)}</p>`;
-  if (!c.most) { box.innerHTML = `${line}<p class="note">현금이 부족해서 1주도 살 수 없어요.</p>`; return; }
+  if (!c.most) {
+    box.innerHTML = `${line}<p class="note">${side === 'buy' ? '현금이 부족해서 1주도 살 수 없어요.' : '가진 수량을 모두 팔기로 주문해 두었어요.'}</p>`;
+    return;
+  }
   box.innerHTML = `${line}
     <label>수량 (주)<span class="qty"><input type="text" id="qty" inputmode="numeric" autocomplete="off" value="${side === 'buy' ? 1 : c.most}">
       <button data-act="max">최대 ${num(c.most)}주</button></span></label>
-    <div id="sum"></div><button class="primary" id="go" data-side="${side}"></button>`;
+    <div id="sum"></div>
+    <p class="note"><b>${closeLabel(c.market)}로 체결돼요.</b><br><span class="sub">그날이 휴장일이거나 장이 이미 끝났으면 다음 거래일 종가로 체결돼요. 금액은 마지막 종가로 계산한 예상이에요.</span></p>
+    <button class="primary" id="go" data-side="${side}"></button>`;
   updateSum(side);
 }
 
 function updateSum(side) {
   const c = current(side), qty = digits($('#qty').value), ok = qty >= 1 && qty <= c.most, go = $('#go');
   go.disabled = !ok;
-  go.textContent = `${c.name} ${num(qty)}주 ${side === 'buy' ? '사기' : '팔기'}`;
+  go.textContent = `${c.name} ${num(qty)}주 ${side === 'buy' ? '사기' : '팔기'} 주문`;
   if (!ok) {
-    $('#sum').innerHTML = `<p class="sub">${qty ? `최대 ${num(c.most)}주까지 ${side === 'buy' ? '살' : '팔'} 수 있어요.` : '수량을 입력해 주세요.'}</p>`;
+    $('#sum').innerHTML = `<p class="sub">${qty ? `최대 ${num(c.most)}주까지 주문할 수 있어요.` : '수량을 입력해 주세요.'}</p>`;
     return;
   }
   const amount = toWon(qty, c.q.price, c.q.fx);
   if (side === 'buy') {
-    $('#sum').innerHTML = `<div class="row"><span class="sub">사는 금액</span><b>${won(amount)}</b></div><div class="row"><span class="sub">남는 현금</span><span>${won(c.acc.cash - amount)}</span></div>`;
+    $('#sum').innerHTML = `<div class="row"><span class="sub">예상 금액</span><b>${won(amount)}</b></div><div class="row"><span class="sub">주문 뒤 쓸 수 있는 현금</span><span>${won(c.free.cash - amount)}</span></div>`;
   } else {
     const cost = c.h.cost * qty / c.h.qty;
-    $('#sum').innerHTML = `<div class="row"><span class="sub">받는 금액</span><b>${won(amount)}</b></div><div class="row"><span class="sub">예상 손익</span>${change(amount - cost, cost)}</div>`;
+    $('#sum').innerHTML = `<div class="row"><span class="sub">예상 금액</span><b>${won(amount)}</b></div><div class="row"><span class="sub">예상 손익</span>${change(amount - cost, cost)}</div>`;
   }
 }
 
 function historyView(ledger) {
   const when = (at) => new Date(at).toLocaleString('ko-KR', { month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
-  main.innerHTML = `${[...ledger.trades].reverse().map((t) => `<section class="card">
+  main.innerHTML = `${orders(ledger).length ? `<h2 class="first">대기 중인 주문</h2>${waitingCards(ledger)}<h2>체결된 거래</h2>` : ''}
+    ${ledger.trades.map((t, i) => [t, i]).reverse().map(([t, i]) => `<section class="card">
       <div class="row"><b>${esc(t.name)}</b><b>${won(t.amount)}</b></div>
       <div class="row"><span class="sub">${num(t.qty)}주 × ${money(t.price, t.market)}${t.market === 'US' ? ` × ${rate(t.fx)}` : ''}</span><span class="${t.side === 'buy' ? 'up' : 'down'}">${t.side === 'buy' ? '샀어요' : '팔았어요'}</span></div>
-      <p class="sub">${dayLabel(t.day)} 종가 · ${when(t.at)} 기록</p></section>`).join('') || '<p class="note">아직 거래가 없어요.</p>'}
+      ${t.ordered ? `<p class="sub">${dayLabel(t.day)} 종가 · ${when(t.at)} 주문</p>`
+        : `<div class="row foot"><span class="sub">${dayLabel(t.day)} 종가 · 바로 체결된 예전 거래</span><button class="small" data-remove="${i}" aria-label="${esc(t.name)} 거래 지우기">지우기</button></div>`}</section>`).join('') || '<p class="note">아직 거래가 없어요.</p>'}
     <h2>백업</h2><div class="stack"><p class="sub">모의투자 장부와 실제 보유는 이 폰에만 저장돼요. 폰을 바꾸거나 앱을 지우기 전에 백업해 두세요.</p>
       <button class="wide" data-act="backup">백업 파일 저장</button>${restoreButton}</div>
     <h2>새로 시작</h2><div class="stack"><label class="check"><input type="checkbox" id="sure">모의투자 장부를 지우고 시작 금액부터 다시 정할게요</label>
@@ -306,11 +369,13 @@ function showFound() {
 // ---- 동작
 function submit(side) {
   const c = current(side), qty = digits($('#qty').value);
-  save(trade(load(), { side, code: c.code, name: c.name, market: c.market, qty, price: c.q.price, fx: c.q.fx, day: c.q.day }));
-  if (side === 'buy') state.buyCode = null;
+  save(placeOrder(load(), { side, code: c.code, name: c.name, market: c.market, source: c.source, qty, price: c.q.price, fx: c.q.fx }));
+  state.tab = 'home';
+  state.buyCode = null;
+  localStorage.setItem(VIEW_KEY, 'mock');
   navigator.storage?.persist?.();
   render();
-  notice(`${c.name} ${num(qty)}주를 ${money(c.q.price, c.market)}에 ${side === 'buy' ? '샀어요' : '팔았어요'}.`);
+  notice(`${c.name} ${num(qty)}주 ${side === 'buy' ? '사기' : '팔기'}를 주문했어요. ${closeLabel(c.market)}로 체결돼요.`);
 }
 
 async function backup() {
@@ -376,6 +441,8 @@ document.addEventListener('click', async (e) => {
     else if (b.dataset.market) { state.market = b.dataset.market; state.buyCode = null; render(); }
     else if (b.dataset.code) { state.buyCode = b.dataset.code; document.activeElement?.blur(); render(); }
     else if (b.dataset.hold) { state.sellCode = b.dataset.hold; render(); }
+    else if (b.dataset.cancel) { save(cancelOrder(load(), Number(b.dataset.cancel))); render(); notice('주문을 취소했어요.'); }
+    else if (b.dataset.remove) { save(removeOldTrade(load(), Number(b.dataset.remove))); render(); notice('거래를 지웠어요.'); }
     else if (b.id === 'go') submit(b.dataset.side);
     else if (b.dataset.act) await actions[b.dataset.act]();
   } catch (err) {
@@ -413,14 +480,23 @@ document.addEventListener('change', async (e) => {
   }
 });
 
-// 앱을 다시 열었을 때 새 종가를 받는다. 입력 중인 주문은 건드리지 않는다.
+// 새 종가를 받고 대기 주문을 체결한다. 입력 중인 화면은 건드리지 않는다.
+async function refresh() {
+  await loadPrices();
+  const results = await settle();
+  if (['home', 'history'].includes(state.tab) && !state.edit) render();
+  showResults(results);
+}
+
+// 앱을 다시 열었을 때도 새로 받는다.
 document.addEventListener('visibilitychange', async () => {
   if (document.visibilityState !== 'visible' || !state.loaded) return;
-  await loadPrices();
-  if (state.tab === 'home' && !state.edit) render();
+  await refresh();
 });
 
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 await loadPrices();
+const filled = await settle();
 render();
+showResults(filled);
 if (load() && !state.books.KR && !state.books.US) notice('종가를 받지 못했어요. 인터넷 연결을 확인해 주세요.', true);

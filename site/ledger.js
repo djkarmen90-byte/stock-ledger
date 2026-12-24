@@ -1,4 +1,5 @@
 // 모의투자 장부. 거래 기록만 저장하고, 현금과 보유 종목은 기록에서 계산합니다.
+// 주문은 orders에 대기로 두었다가, 주문한 뒤 처음 나온 종가로 체결되면 trades로 옮깁니다.
 // 현금은 원화 하나로 관리합니다. 미국 주식은 거래할 때의 환율로 바꾼 원화 금액(amount)을 남깁니다.
 
 export class LedgerError extends Error {}
@@ -44,12 +45,61 @@ export function account(ledger) {
   return acc;
 }
 
-// 새 거래를 더한 장부를 돌려줍니다. 할 수 없는 거래면 LedgerError.
-export function trade(ledger, { side, code, name, market, qty, price, fx, day }) {
+export const orders = (ledger) => ledger.orders ?? [];
+
+// 대기 중인 주문에 묶인 몫을 뺀, 지금 주문할 수 있는 현금과 수량.
+export function available(ledger) {
+  const acc = account(ledger), sum = (list, f) => list.reduce((n, o) => n + f(o), 0);
+  return {
+    cash: Math.max(0, acc.cash - sum(orders(ledger).filter((o) => o.side === 'buy'), (o) => o.estimate)),
+    qty: (code) => (acc.holdings.get(code)?.qty ?? 0) - sum(orders(ledger).filter((o) => o.side === 'sell' && o.code === code), (o) => o.qty),
+  };
+}
+
+// 대기 주문을 더한 장부를 돌려줍니다. price와 fx는 예상 금액을 잡는 마지막 종가와 환율입니다.
+export function placeOrder(ledger, { side, code, name, market, source, qty, price, fx }, at = new Date()) {
   if (!Number.isSafeInteger(qty) || qty <= 0) throw new LedgerError('수량은 1주 이상이어야 해요.');
-  const t = { at: new Date().toISOString(), day, side, code, name, market, qty, price, fx, amount: toWon(qty, price, fx) };
-  const next = { ...ledger, trades: [...ledger.trades, t] };
-  account(next);
+  const free = available(ledger), estimate = toWon(qty, price, fx);
+  if (side === 'buy' && estimate > free.cash) throw new LedgerError(`현금이 부족해요. 최대 ${maxBuyable(free.cash, price, fx).toLocaleString()}주까지 주문할 수 있어요.`);
+  if (side === 'sell' && qty > free.qty(code)) throw new LedgerError(`가진 수량보다 많아요. 최대 ${free.qty(code).toLocaleString()}주까지 주문할 수 있어요.`);
+  const id = 1 + Math.max(0, ...orders(ledger).map((o) => o.id));
+  return { ...ledger, orders: [...orders(ledger), { id, at: at.toISOString(), side, code, name, market, source, qty, estimate }] };
+}
+
+export const cancelOrder = (ledger, id) => ({ ...ledger, orders: orders(ledger).filter((o) => o.id !== id) });
+
+// 주문이 체결될 거래일: 주문한 뒤에 장이 마감된 첫날. days는 [[날짜, 마감 시각], …]이고 날짜순입니다.
+export const daysAfter = (order, days) => days.filter(([, closedAt]) => Date.parse(closedAt) > Date.parse(order.at)).map(([day]) => day);
+
+// 대기 주문을 체결합니다. fills: [{ id, day, price, fx }]. 이미 처리된 주문은 건너뜁니다.
+// 종가가 올라 현금이 모자라면 살 수 있는 만큼만 삽니다.
+export function fillOrders(ledger, fills) {
+  const results = [];
+  for (const f of [...fills].sort((a, b) => a.day.localeCompare(b.day) || a.id - b.id)) {
+    const o = orders(ledger).find((x) => x.id === f.id);
+    if (!o) continue;
+    const acc = account(ledger);
+    const most = o.side === 'buy' ? maxBuyable(acc.cash, f.price, f.fx) : acc.holdings.get(o.code)?.qty ?? 0;
+    const qty = Math.min(o.qty, most);
+    ledger = cancelOrder(ledger, o.id);
+    if (qty > 0) {
+      const t = { at: o.at, day: f.day, side: o.side, code: o.code, name: o.name, market: o.market, qty, price: f.price, fx: f.fx, amount: toWon(qty, f.price, f.fx), ordered: o.qty };
+      ledger = { ...ledger, trades: [...ledger.trades, t] };
+    }
+    results.push({ order: o, qty, price: f.price });
+  }
+  return { ledger, results };
+}
+
+// 주문 없이 바로 체결되던 예전 방식의 거래를 지웁니다. 뒤의 거래와 맞지 않게 되면 LedgerError.
+export function removeOldTrade(ledger, i) {
+  if (ledger.trades[i]?.ordered) throw new LedgerError('체결된 주문은 지울 수 없어요.');
+  const next = { ...ledger, trades: ledger.trades.filter((_, k) => k !== i) };
+  try {
+    account(next);
+  } catch {
+    throw new LedgerError('이 주식을 이미 팔았거나 그 돈을 써서 지울 수 없어요.');
+  }
   return next;
 }
 
@@ -63,8 +113,12 @@ export function parseBackup(text) {
   const ok = l?.version === 1 && Number.isSafeInteger(l.start) && l.start > 0 && Array.isArray(l.trades) &&
     l.trades.every((t) => t && ['buy', 'sell'].includes(t.side) && ['KR', 'US'].includes(t.market) &&
       str(t.code) && str(t.name) && /^\d{4}-\d\d-\d\d$/.test(t.day) && !Number.isNaN(Date.parse(t.at)) &&
-      Number.isSafeInteger(t.qty) && t.qty > 0 && pos(t.price) && pos(t.fx) && t.amount === toWon(t.qty, t.price, t.fx));
+      Number.isSafeInteger(t.qty) && t.qty > 0 && pos(t.price) && pos(t.fx) && t.amount === toWon(t.qty, t.price, t.fx)) &&
+    (l.orders === undefined || (Array.isArray(l.orders) && new Set(l.orders.map((o) => o?.id)).size === l.orders.length &&
+      l.orders.every((o) => o && Number.isSafeInteger(o.id) && o.id > 0 && ['buy', 'sell'].includes(o.side) &&
+        ['kr', 'kr_etf', 'us'].includes(o.source) && o.market === (o.source === 'us' ? 'US' : 'KR') && str(o.code) && str(o.name) &&
+        !Number.isNaN(Date.parse(o.at)) && Number.isSafeInteger(o.qty) && o.qty > 0 && Number.isSafeInteger(o.estimate) && o.estimate >= 0)));
   if (!ok) throw bad;
   try { account(l); } catch { throw bad; }
-  return { version: 1, start: l.start, trades: l.trades };
+  return { version: 1, start: l.start, trades: l.trades, ...(l.orders && { orders: l.orders }) };
 }

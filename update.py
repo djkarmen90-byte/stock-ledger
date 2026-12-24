@@ -1,4 +1,9 @@
-"""종가와 환율을 받아 site/data에 저장합니다. GitHub Actions가 하루 네 번 실행합니다."""
+"""종가와 환율을 받아 site/data에 저장합니다. GitHub Actions가 하루 네 번 실행합니다.
+
+- kr.json, kr_etf.json, us.json, fx.json: 가장 최근 값 (화면 표시용)
+- history/<이름>/<날짜>.json: 날짜별 종가 (대기 중인 주문을 맞는 날의 종가로 체결하는 데 씀)
+- history/index.json: 저장된 날짜와 장 마감 시각, history/fx.json: 날짜별 환율
+"""
 import json
 import sys
 from datetime import date, timedelta
@@ -8,42 +13,72 @@ import prices
 
 DATA = Path(__file__).parent / "site" / "data"
 TOO_OLD = timedelta(days=12)  # 명절 연휴보다 길게 멈추면 고장으로 본다.
+KEEP_DAYS = 120  # 날짜별 종가를 보관할 거래일 수 (약 반년)
 
-
-def book_json(result, least):
-    day, book = result
-    if len(book) < least:
-        raise prices.PriceError(f"종목이 {len(book)}개뿐이에요. 자료가 덜 온 것 같아요.")
-    return {"day": day, "stocks": [[c, r["name"], r["close"]] for c, r in book.iterrows()]}
-
-
-def fx_json(result):
-    return {"day": result[0], "rate": result[1]}
-
-
-JOBS = {
-    "kr.json": lambda: book_json(prices.official_close(), 2000),
-    "kr_etf.json": lambda: book_json(prices.kr_etfs(), 800),
-    "us.json": lambda: book_json(prices.us_prices(), 10000),
-    "fx.json": lambda: fx_json(prices.usd_krw()),
+# 이름: (받는 함수, 이보다 적으면 자료가 덜 온 것으로 보는 종목 수)
+BOOKS = {
+    "kr": (prices.kr_stocks, 2000),
+    "kr_etf": (prices.kr_etfs, 800),
+    "us": (prices.us_prices, 10000),
 }
 
 
+def read(path, default=None):
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else default
+
+
+def write(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+
+
+def update_book(name, fetch, least):
+    index = read(DATA / "history" / "index.json", {})
+    saved = dict(index.get(name, []))
+    snapshots = [(at, book) for at, book in fetch() if len(book) >= least]
+    if not snapshots:
+        raise prices.PriceError("종목 수가 너무 적어요. 자료가 덜 온 것 같아요.")
+    for closed_at, book in snapshots:
+        day = closed_at[:10]
+        if day not in saved:  # 확정된 종가는 다시 쓰지 않는다.
+            write(DATA / "history" / name / f"{day}.json", dict(zip(book.index, book["close"].tolist())))
+            saved[day] = closed_at
+    for day in sorted(saved)[:-KEEP_DAYS]:
+        del saved[day]
+        (DATA / "history" / name / f"{day}.json").unlink(missing_ok=True)
+    index[name] = sorted(saved.items())
+    write(DATA / "history" / "index.json", index)
+
+    closed_at, book = snapshots[0]
+    old = read(DATA / f"{name}.json")
+    if old is None or closed_at[:10] > old["day"]:
+        write(DATA / f"{name}.json", {"day": closed_at[:10], "stocks": [[c, r["name"], r["close"]] for c, r in book.iterrows()]})
+
+
+def update_fx():
+    path = DATA / "history" / "fx.json"
+    rates = {**prices.usd_krw(), **read(path, {})}
+    rates = dict(sorted(rates.items())[-KEEP_DAYS:])
+    write(path, rates)
+    day = max(rates)
+    write(DATA / "fx.json", {"day": day, "rate": rates[day]})
+
+
 def main():
-    DATA.mkdir(parents=True, exist_ok=True)
+    jobs = {name: lambda name=name, job=job: update_book(name, *job) for name, job in BOOKS.items()}
+    jobs["fx"] = update_fx
     broken = []
-    for name, job in JOBS.items():
-        path = DATA / name
-        old = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+    for name, job in jobs.items():
+        error = ""
         try:
-            new = job()
-            if old is None or new["day"] >= old["day"]:
-                path.write_text(json.dumps(new, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-                old = new
-            print(f"{name}: {old['day']}")
+            job()
         except Exception as e:  # 하나가 실패해도 나머지는 새로 받고, 실패한 것은 예전 값을 둔다.
-            print(f"::warning::{name}: {e} (저장된 날짜: {old['day'] if old else '없음'})")
-        if old is None or date.today() - date.fromisoformat(old["day"]) > TOO_OLD:
+            error = f" ::warning::{name}: {e}"
+        latest = read(DATA / f"{name}.json")
+        print(f"{name}: {latest['day'] if latest else '없음'}")
+        if error:
+            print(error.strip())
+        if latest is None or date.today() - date.fromisoformat(latest["day"]) > TOO_OLD:
             broken.append(name)
     if broken:
         sys.exit(f"종가를 오래 받지 못했어요: {', '.join(broken)}")

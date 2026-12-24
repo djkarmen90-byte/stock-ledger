@@ -19,6 +19,7 @@ DataReader(야후)의 원/달러 환율 중 하루가 끝난 마지막 값을 �
 import io
 import math
 import re
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -42,6 +43,11 @@ US_LISTS = [
     "https://api.stock.naver.com/etf/marketValue",
 ]
 LOOKBACK_DAYS = 12
+
+
+KR_CLOSE = "{}T15:30:00+09:00"
+
+# 종가 자료는 모두 (장 마감 시각, 종목별 name·close 표)의 목록이고, 최근 날짜가 먼저입니다.
 
 
 class PriceError(Exception):
@@ -85,8 +91,8 @@ def _book(names, close):
     return df
 
 
-def official_close(now=None):
-    """(기준일, 종목별 종가 표)를 돌려줍니다. 검증을 통과한 가장 최근 거래일을 씁니다."""
+def kr_stocks(now=None):
+    """검증을 통과한 최근 거래일들의 국내 주식 종가."""
     now = now or datetime.now(KST)
     start = (now - timedelta(days=40)).strftime("%Y-%m-%d")
     today = now.strftime("%Y-%m-%d")
@@ -99,12 +105,14 @@ def official_close(now=None):
     except Exception as e:
         raise PriceError("시세 서버에 연결하지 못했어요. 인터넷 연결을 확인해 주세요.") from e
 
+    found = []
     for i in range(len(days) - 1, -1, -1):
         day, krx = days[i], files[days[i]]
         closed = day < today or now.time() >= MARKET_CLOSED
         # 1) 거래량이 그날 최종 거래량과 같으면 마감 뒤 자료다.
         if closed and krx is not None and _matches(krx, market, day, "Volume"):
-            return day, _book(krx["Name"], krx["Close"])
+            found.append((KR_CLOSE.format(day), _book(krx["Name"], krx["Close"])))
+            continue
         # 2) 아니면 다음 거래일 자료의 '종가 - 전일 대비'로 구한다.
         if i + 1 < len(days):
             nxt = files[days[i + 1]]
@@ -112,12 +120,15 @@ def official_close(now=None):
                 close = nxt["Close"] - nxt["Changes"]
                 if krx is not None:  # 다음 날 새로 상장한 종목은 뺀다.
                     close = close[close.index.isin(krx.index)]
-                return day, _book(nxt["Name"], close).reindex(nxt.index).dropna().astype({"close": int})
+                book = _book(nxt["Name"], close).reindex(nxt.index).dropna().astype({"close": int})
+                found.append((KR_CLOSE.format(day), book))
+    if found:
+        return found
     raise PriceError("확정된 종가를 찾지 못했어요. 잠시 뒤 다시 시도해 주세요.")
 
 
 def kr_etfs(now=None):
-    """(기준일, 국내 ETF 종가 표). 확정된 가장 최근 거래일의 값입니다."""
+    """확정된 마지막 거래일과 그 전날의 국내 ETF 종가."""
     now = now or datetime.now(KST)
     today = now.strftime("%Y-%m-%d")
     start = (now - timedelta(days=30)).strftime("%Y-%m-%d")
@@ -134,34 +145,32 @@ def kr_etfs(now=None):
     last, before = closes[0].index[-1], closes[0].index[-2]
     finished = last.strftime("%Y-%m-%d") < today or now.time() >= MARKET_CLOSED
     price, previous = etfs["Price"], etfs["Price"] - etfs["Change"]
+    found = []
     if finished and is_close_of(price, last):
-        return last.strftime("%Y-%m-%d"), _book(etfs["Name"], price)
-    if is_close_of(previous, before):  # 장중이면 '현재가 - 전일 대비'가 전날 종가다.
-        return before.strftime("%Y-%m-%d"), _book(etfs["Name"], previous)
+        found.append((KR_CLOSE.format(last.strftime("%Y-%m-%d")), _book(etfs["Name"], price)))
+    if is_close_of(previous, before):  # '현재가 - 전일 대비'가 전날 종가다.
+        found.append((KR_CLOSE.format(before.strftime("%Y-%m-%d")), _book(etfs["Name"], previous)))
+    if found:
+        return found
     raise PriceError("국내 ETF 종가의 날짜를 확인하지 못했어요.")
 
 
-def _last_close(symbol, last_day):
-    """last_day까지의 마지막 (날짜, 종가)."""
-    start = (last_day - timedelta(days=20)).strftime("%Y-%m-%d")
-    try:
-        close = fdr.DataReader(symbol, start)["Close"].dropna()
-    except Exception as e:
-        raise PriceError("시세 서버에 연결하지 못했어요. 인터넷 연결을 확인해 주세요.") from e
-    close = close[(close.index <= pd.Timestamp(last_day)) & (close > 0)]
-    if close.empty:
-        raise PriceError("최근 종가를 찾지 못했어요.")
-    return close.index[-1].strftime("%Y-%m-%d"), round(float(close.iloc[-1]), 4)
-
-
 def usd_krw(now=None):
-    """하루가 끝나 더는 바뀌지 않는 마지막 (날짜, 1달러의 원화 가격)."""
+    """하루가 끝나 더는 바뀌지 않는 {날짜: 1달러의 원화 가격}."""
     now = now or datetime.now(timezone.utc)
-    return _last_close("USD/KRW", now.date() - timedelta(days=1))
+    start = (now - timedelta(days=20)).strftime("%Y-%m-%d")
+    try:
+        close = fdr.DataReader("USD/KRW", start)["Close"].dropna()
+    except Exception as e:
+        raise PriceError("환율을 받지 못했어요.") from e
+    rates = {d.strftime("%Y-%m-%d"): round(float(v), 4) for d, v in close.items() if d.date() < now.date() and v > 0}
+    if not rates:
+        raise PriceError("최근 환율을 찾지 못했어요.")
+    return rates
 
 
 def us_prices():
-    """(기준일, 미국 주식·ETF의 달러 종가 표). 시가총액이 큰 순서입니다."""
+    """마지막 거래일의 미국 주식·ETF 달러 종가. 시가총액이 큰 순서입니다."""
     session = requests.Session()  # 연결을 재사용해야 100쪽 넘는 목록을 빨리 받는다.
 
     def page(job):
@@ -199,10 +208,12 @@ def us_book(stocks):
     if any(s["marketStatus"] == "OPEN" for s in stocks):
         raise MarketOpen("미국 장이 열려 있어 종가가 아직 없어요.")
     day = max(s["localTradedAt"][:10] for s in stocks)
+    # 일찍 닫는 날도 있어서, 그날 가장 많은 종목이 끝난 시각을 마감 시각으로 본다.
+    closed_at = Counter(s["localTradedAt"] for s in stocks if s["localTradedAt"][:10] == day).most_common(1)[0][0]
     # 거래가 뜸한 종목은 마지막 종가를 쓰되, 열흘 넘게 거래가 없으면 뺀다.
     oldest = (datetime.strptime(day, "%Y-%m-%d") - timedelta(days=10)).strftime("%Y-%m-%d")
     rows = {}
     for s in sorted(stocks, key=lambda s: -number(s["marketValue"])):
         if number(s["closePrice"]) > 0 and s["localTradedAt"][:10] >= oldest:
             rows.setdefault(s["symbolCode"].replace(" ", "-"), (s["stockName"], number(s["closePrice"])))
-    return day, pd.DataFrame.from_dict(rows, orient="index", columns=["name", "close"])
+    return [(closed_at, pd.DataFrame.from_dict(rows, orient="index", columns=["name", "close"]))]
