@@ -49,6 +49,10 @@ button:disabled { opacity: .45; cursor: default; }
 .pick { align-items: center; margin: 0; }
 .foot { align-items: center; margin-top: 4px; }
 button.small { min-height: 40px; padding: 6px 14px; font-size: .875rem; flex: none; }
+.amount { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+.amount input { flex: 1 1 170px; min-width: 0; }
+.amount output { font-size: 1.0625rem; font-weight: 700; }
+.amount output:empty { display: none; }
 .qty { display: grid; grid-template-columns: 1fr auto; gap: 8px; }
 .found { display: grid; background: var(--card); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
 .found button { border: 0; border-radius: 0; text-align: left; display: flex; justify-content: space-between; gap: 12px; font-weight: 500; }

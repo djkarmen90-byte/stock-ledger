@@ -23,6 +23,19 @@ const saveReal = (list) => localStorage.setItem(REAL_KEY, JSON.stringify(list));
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const num = (n) => Math.round(n).toLocaleString('ko-KR');
 const won = (n) => `${num(n)}원`;
+// 읽기 쉬운 금액: 10000000 → 1천만원, 125000000 → 1억 2천5백만원
+const wonWords = (n) => {
+  const group = (g) => [[1000, '천'], [100, '백']].map(([unit, word]) => {
+    const d = Math.floor(g / unit) % 10;
+    return d ? d + word : '';
+  }).join('') + (g % 100 || '');
+  const parts = [[1e12, '조'], [1e8, '억'], [1e4, '만']].map(([unit, word]) => {
+    const g = Math.floor(n / unit) % 1e4;
+    return g ? group(g) + word : '';
+  });
+  if (n % 1e4) parts.push(num(n % 1e4));
+  return n ? `${parts.filter(Boolean).join(' ')}원` : '';
+};
 const signed = (n) => `${n > 0 ? '+' : ''}${won(n)}`;
 const usd = (n) => '$' + n.toLocaleString('en-US', n >= 1
   ? { minimumFractionDigits: 2, maximumFractionDigits: 2 } : { minimumFractionDigits: 4, maximumFractionDigits: 4 });
@@ -176,7 +189,7 @@ const restoreButton = '<button class="wide" data-act="restore">백업 파일 불
 function startView() {
   main.innerHTML = `<div class="stack">${installHint()}
     <p>가상의 돈으로 국내·미국 주식과 ETF를 사고팔아 보는 장부예요. 얼마로 시작할까요?</p>
-    <label>시작 금액 (원)<input type="text" id="start" inputmode="numeric" autocomplete="off" value="10,000,000"></label>
+    <label>시작 금액 (원)<span class="amount"><input type="text" id="start" inputmode="numeric" autocomplete="off" value="10,000,000"><output id="words" for="start">${wonWords(10_000_000)}</output></span></label>
     <button class="primary" data-act="start">시작하기</button>${restoreButton}</div>`;
 }
 
@@ -456,7 +469,7 @@ document.addEventListener('input', (e) => {
   if (t.id === 'search') { if (!state.edit) { state.buyCode = null; $('#order').innerHTML = ''; } showFound(); }
   if ('decimal' in t.dataset) { t.value = decimalText(t.value); preview(); }
   if (t.id === 'qty') { const n = digits(t.value); t.value = n ? num(n) : ''; updateSum($('#go').dataset.side); }
-  if (t.id === 'start') { const n = Math.min(digits(t.value), 1e12); t.value = n ? num(n) : ''; }
+  if (t.id === 'start') { const n = Math.min(digits(t.value), 1e12); t.value = n ? num(n) : ''; $('#words').textContent = wonWords(n); }
   if (t.id === 'sure') $('#reset').disabled = !t.checked;
 });
 
