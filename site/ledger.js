@@ -1,14 +1,23 @@
 // 모의투자 장부. 거래 기록만 저장하고, 현금과 보유 종목은 기록에서 계산합니다.
 // 주문은 orders에 대기로 두었다가, 주문한 뒤 처음 나온 종가로 체결되면 trades로 옮깁니다.
 // 현금은 원화 하나로 관리합니다. 미국 주식은 거래할 때의 환율로 바꾼 원화 금액(amount)을 남깁니다.
+// 수수료(fee)와 세금(tax)은 체결할 때 계산해 거래에 남깁니다. 이 값이 없는 예전 거래는 0으로 봅니다.
 
 export class LedgerError extends Error {}
 
 export const toWon = (qty, price, fx = 1) => Math.round(qty * price * fx);
 
-export function maxBuyable(cash, price, fx = 1) {
-  let qty = Math.floor(cash / (price * fx));
-  while (qty > 0 && toWon(qty, price, fx) > cash) qty--;
+// 주식 금액에 붙는 수수료와 세금(원 미만 버림). 세금은 팔 때만 내고, 국내 ETF에는 없습니다.
+export function charges({ side, market, source }, amount, rates) {
+  const cut = (percent) => Math.floor(amount * percent / 100 + 1e-6);
+  return { fee: cut(rates[market].fee), tax: side === 'sell' && source !== 'kr_etf' ? cut(rates[market].tax) : 0 };
+}
+
+// 수수료까지 낼 수 있는 최대 수량
+export function maxBuyable(cash, price, fx, market, rates) {
+  const total = (qty) => { const a = toWon(qty, price, fx); return a + charges({ side: 'buy', market }, a, rates).fee; };
+  let qty = Math.floor(cash / (price * fx * (1 + rates[market].fee / 100))) + 1;
+  while (qty > 0 && total(qty) > cash) qty--;
   return qty;
 }
 
@@ -18,24 +27,26 @@ export function open(start) {
 }
 
 export function account(ledger) {
-  const acc = { start: ledger.start, cash: ledger.start, realized: 0, holdings: new Map() };
+  const acc = { start: ledger.start, cash: ledger.start, realized: 0, paid: 0, holdings: new Map() };
   for (const t of ledger.trades) {
+    const extra = (t.fee ?? 0) + (t.tax ?? 0);
+    acc.paid += extra;
     const h = acc.holdings.get(t.code) ??
       { code: t.code, name: t.name, market: t.market, qty: 0, cost: 0, localCost: 0 };
     h.lastPrice = t.price;
     h.lastFx = t.fx;
     if (t.side === 'buy') {
-      if (t.amount > acc.cash) throw new LedgerError(`현금이 부족해요. 최대 ${maxBuyable(acc.cash, t.price, t.fx).toLocaleString()}주까지 살 수 있어요.`);
-      acc.cash -= t.amount;
+      if (t.amount + extra > acc.cash) throw new LedgerError('현금이 부족해요.');
+      acc.cash -= t.amount + extra;
       h.qty += t.qty;
-      h.cost += t.amount;
+      h.cost += t.amount + extra; // 산 수수료까지 산 금액으로 본다.
       h.localCost += t.qty * t.price;
       acc.holdings.set(t.code, h);
     } else {
       if (t.qty > h.qty) throw new LedgerError(`가진 수량보다 많아요. 최대 ${h.qty.toLocaleString()}주까지 팔 수 있어요.`);
       const soldCost = Math.round(h.cost * t.qty / h.qty);
-      acc.cash += t.amount;
-      acc.realized += t.amount - soldCost;
+      acc.cash += t.amount - extra;
+      acc.realized += t.amount - extra - soldCost;
       h.localCost -= h.localCost / h.qty * t.qty;
       h.cost -= soldCost;
       h.qty -= t.qty;
@@ -57,10 +68,11 @@ export function available(ledger) {
 }
 
 // 대기 주문을 더한 장부를 돌려줍니다. price와 fx는 예상 금액을 잡는 마지막 종가와 환율입니다.
-export function placeOrder(ledger, { side, code, name, market, source, qty, price, fx }, at = new Date()) {
+export function placeOrder(ledger, { side, code, name, market, source, qty, price, fx }, rates, at = new Date()) {
   if (!Number.isSafeInteger(qty) || qty <= 0) throw new LedgerError('수량은 1주 이상이어야 해요.');
-  const free = available(ledger), estimate = toWon(qty, price, fx);
-  if (side === 'buy' && estimate > free.cash) throw new LedgerError(`현금이 부족해요. 최대 ${maxBuyable(free.cash, price, fx).toLocaleString()}주까지 주문할 수 있어요.`);
+  const free = available(ledger), amount = toWon(qty, price, fx), { fee, tax } = charges({ side, market, source }, amount, rates);
+  const estimate = side === 'buy' ? amount + fee : Math.max(0, amount - fee - tax);
+  if (side === 'buy' && estimate > free.cash) throw new LedgerError(`현금이 부족해요. 최대 ${maxBuyable(free.cash, price, fx, market, rates).toLocaleString()}주까지 주문할 수 있어요.`);
   if (side === 'sell' && qty > free.qty(code)) throw new LedgerError(`가진 수량보다 많아요. 최대 ${free.qty(code).toLocaleString()}주까지 주문할 수 있어요.`);
   const id = 1 + Math.max(0, ...orders(ledger).map((o) => o.id));
   return { ...ledger, orders: [...orders(ledger), { id, at: at.toISOString(), side, code, name, market, source, qty, estimate }] };
@@ -73,17 +85,18 @@ export const daysAfter = (order, days) => days.filter(([, closedAt]) => Date.par
 
 // 대기 주문을 체결합니다. fills: [{ id, day, price, fx }]. 이미 처리된 주문은 건너뜁니다.
 // 종가가 올라 현금이 모자라면 살 수 있는 만큼만 삽니다.
-export function fillOrders(ledger, fills) {
+export function fillOrders(ledger, fills, rates) {
   const results = [];
   for (const f of [...fills].sort((a, b) => a.day.localeCompare(b.day) || a.id - b.id)) {
     const o = orders(ledger).find((x) => x.id === f.id);
     if (!o) continue;
     const acc = account(ledger);
-    const most = o.side === 'buy' ? maxBuyable(acc.cash, f.price, f.fx) : acc.holdings.get(o.code)?.qty ?? 0;
+    const most = o.side === 'buy' ? maxBuyable(acc.cash, f.price, f.fx, o.market, rates) : acc.holdings.get(o.code)?.qty ?? 0;
     const qty = Math.min(o.qty, most);
     ledger = cancelOrder(ledger, o.id);
     if (qty > 0) {
-      const t = { at: o.at, day: f.day, side: o.side, code: o.code, name: o.name, market: o.market, qty, price: f.price, fx: f.fx, amount: toWon(qty, f.price, f.fx), ordered: o.qty };
+      const amount = toWon(qty, f.price, f.fx);
+      const t = { at: o.at, day: f.day, side: o.side, code: o.code, name: o.name, market: o.market, qty, price: f.price, fx: f.fx, amount, ...charges(o, amount, rates), ordered: o.qty };
       ledger = { ...ledger, trades: [...ledger.trades, t] };
     }
     results.push({ order: o, qty, price: f.price });
@@ -109,11 +122,12 @@ export function parseBackup(text) {
   let l;
   try { l = JSON.parse(text); } catch { throw bad; }
   const str = (v) => typeof v === 'string' && v.length > 0 && v.length < 200;
+  const cut = (v) => v === undefined || (Number.isSafeInteger(v) && v >= 0);
   const pos = (v) => typeof v === 'number' && Number.isFinite(v) && v > 0;
   const ok = l?.version === 1 && Number.isSafeInteger(l.start) && l.start > 0 && Array.isArray(l.trades) &&
     l.trades.every((t) => t && ['buy', 'sell'].includes(t.side) && ['KR', 'US'].includes(t.market) &&
       str(t.code) && str(t.name) && /^\d{4}-\d\d-\d\d$/.test(t.day) && !Number.isNaN(Date.parse(t.at)) &&
-      Number.isSafeInteger(t.qty) && t.qty > 0 && pos(t.price) && pos(t.fx) && t.amount === toWon(t.qty, t.price, t.fx)) &&
+      Number.isSafeInteger(t.qty) && t.qty > 0 && pos(t.price) && pos(t.fx) && cut(t.fee) && cut(t.tax) && t.amount === toWon(t.qty, t.price, t.fx)) &&
     (l.orders === undefined || (Array.isArray(l.orders) && new Set(l.orders.map((o) => o?.id)).size === l.orders.length &&
       l.orders.every((o) => o && Number.isSafeInteger(o.id) && o.id > 0 && ['buy', 'sell'].includes(o.side) &&
         ['kr', 'kr_etf', 'us'].includes(o.source) && o.market === (o.source === 'us' ? 'US' : 'KR') && str(o.code) && str(o.name) &&

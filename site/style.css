@@ -20,7 +20,8 @@ body {
 h1 { font-size: 1.375rem; font-weight: 700; margin: 0; }
 h2 { font-size: 1.0625rem; font-weight: 700; margin: 28px 0 10px; }
 p { margin: 0; }
-header { margin-bottom: 16px; }
+header { margin-bottom: 16px; display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+header [aria-current=page] { background: var(--main); color: var(--on-main); border-color: transparent; }
 .sub, #basis { color: var(--sub); font-size: .875rem; }
 .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 16px; margin-bottom: 10px; }
 .row { display: flex; justify-content: space-between; gap: 12px; }
@@ -50,6 +51,7 @@ button:disabled { opacity: .45; cursor: default; }
 .first { margin-top: 0; }
 .pick { align-items: center; margin: 0; }
 .card .foot { align-items: center; margin-top: 4px; flex-wrap: nowrap; }
+button.small[hidden] { display: none; }
 button.small { min-height: 40px; padding: 6px 14px; font-size: .875rem; flex: none; }
 .amount { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
 .amount input { flex: 1 1 170px; min-width: 0; }
