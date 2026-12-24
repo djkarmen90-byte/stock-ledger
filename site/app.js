@@ -213,22 +213,25 @@ const viewSwitch = (view) => `<div class="seg view">
   <button data-view="real" aria-pressed="${view === 'real'}">실제 보유</button></div>`;
 const summaryRow = (k, v) => `<div class="row"><span class="sub">${k}</span><span>${v}</span></div>`;
 
+const valueReal = (h, q) => valueHolding(h, q?.price, state.data.fx?.rate, loadRates(), book(h.market)?.get(h.code)?.source);
+
 function realView() {
   const items = loadReal().map((h) => {
     const q = quote(h.code, h.market);
-    return { h, q, v: valueHolding(h, q?.price, state.data.fx?.rate) };
+    return { h, q, v: valueReal(h, q) };
   }).sort((a, b) => (b.v?.value ?? 0) - (a.v?.value ?? 0));
   const known = items.filter((i) => i.v);
-  const value = known.reduce((s, i) => s + i.v.value, 0), cost = known.reduce((s, i) => s + i.v.cost, 0);
+  const sum = (key) => known.reduce((s, i) => s + i.v[key], 0), value = sum('value'), cost = sum('cost');
   main.innerHTML = `${viewSwitch('real')}
-    ${items.length ? `<section class="card"><p class="sub">평가 금액</p><p class="total">${wonBox(value)}</p><p>${change(value - cost, cost)}</p>
-      <div class="rows">${summaryRow('산 금액', wonBox(cost))}</div></section>`
+    ${items.length ? `<section class="card"><p class="sub">평가 금액</p><p class="total">${wonBox(value)}</p><p>${change(sum('profit'), cost)}</p>
+      <div class="rows">${summaryRow('산 금액', wonBox(cost))}${summaryRow('수수료와 세금(예상)', wonBox(sum('paid')))}</div></section>`
     : '<p class="note">증권사에서 실제로 가진 주식의 수량과 평단가를 넣으면 수익률을 보여 드려요. 모의투자 현금과는 섞이지 않아요.</p>'}
     <button class="primary" data-act="addReal">보유 주식 추가</button>
     ${items.length ? '<h2>보유 종목</h2>' : ''}
     ${items.map(({ h, q, v }) => `<section class="card"><div class="row"><b>${esc(h.name)}</b><b>${v ? wonBox(v.value) : '환율 없음'}</b></div>
-      <div class="row"><span class="sub">${qtyText(h.qty)}주 · 평단 ${avgText(h.avg, h.market)}</span><span>${v ? change(v.value - v.cost, v.cost) : ''}</span></div>
+      <div class="row"><span class="sub">${qtyText(h.qty)}주 · 평단 ${avgText(h.avg, h.market)}</span><span>${v ? change(v.profit, v.cost) : ''}</span></div>
       <div class="row foot"><span class="sub">${q ? basisOf(q, h.market) : '종가가 없어 평단가로 계산했어요.'}</span><button class="small" data-edit="${esc(h.code)}" aria-label="${esc(h.name)} 수정">수정</button></div></section>`).join('')}
+    ${items.length ? '<p class="sub">손익은 살 때 낸 수수료와, 지금 모두 팔면 낼 수수료·세금을 뺀 값이에요. 비율은 설정에서 바꿀 수 있어요.</p>' : ''}
     ${items.some(({ h }) => h.market === 'US' && !h.fx) ? '<p class="sub">산 환율을 넣지 않은 미국 종목은 지금 환율로 계산해서 환율 손익이 빠져 있어요.</p>' : ''}`;
 }
 
@@ -258,9 +261,9 @@ const formHolding = () => ({
 
 // 저장하기 전에 손익을 미리 보여 줘서 잘못 넣은 값을 알아차리게 한다.
 function preview() {
-  const h = formHolding(), q = quote(h.code, h.market), v = h.qty > 0 && h.avg > 0 && q && valueHolding(h, q.price, state.data.fx?.rate);
+  const h = formHolding(), q = quote(h.code, h.market), v = h.qty > 0 && h.avg > 0 && q && valueReal(h, q);
   $('#preview').innerHTML = !v ? '' : `<p class="sub">${basisOf(q, h.market)}</p>
-    <div class="row"><span class="sub">평가 금액</span><b>${wonBox(v.value)}</b></div><div class="row"><span class="sub">손익</span>${change(v.value - v.cost, v.cost)}</div>
+    <div class="row"><span class="sub">평가 금액</span><b>${wonBox(v.value)}</b></div><div class="row"><span class="sub">수수료와 세금(예상)</span><span>${won(v.paid)}</span></div><div class="row"><span class="sub">손익</span>${change(v.profit, v.cost)}</div>
     ${h.market === 'US' && h.avg > q.price * 50 ? '<p class="note warn">평단가가 지금 가격보다 훨씬 커요. 원이 아니라 달러로 넣었는지 확인해 주세요.</p>' : ''}`;
 }
 
@@ -362,8 +365,8 @@ function updateSum(side) {
 function settingsView() {
   const r = loadRates();
   const field = (id, label, v) => `<label>${label}<input type="text" id="${id}" data-decimal inputmode="decimal" autocomplete="off" value="${decimalText(v.toFixed(6).replace(/\.?0+$/, ''))}"></label>`;
-  main.innerHTML = `<h2 class="first">모의투자 수수료와 세금</h2><div class="stack">
-    <p class="sub">새로 체결되는 거래부터 적용돼요. 이미 체결된 거래 기록은 바뀌지 않아요. 쓰는 증권사의 비율로 바꿔 보세요.</p>
+  main.innerHTML = `<h2 class="first">수수료와 세금</h2><div class="stack">
+    <p class="sub">모의투자는 새로 체결되는 거래부터 적용되고, 이미 체결된 기록은 바뀌지 않아요. 실제 보유 손익에는 바로 적용돼요. 쓰는 증권사의 비율로 바꿔 보세요.</p>
     <section class="card stack"><b>국내</b>${field('kfee', '매매 수수료 (%)', r.KR.fee)}${field('ktax', '팔 때 세금 (%)', r.KR.tax)}
       <p class="sub">국내 ETF를 팔 때는 세금을 빼지 않아요.</p></section>
     <section class="card stack"><b>미국</b>${field('ufee', '매매 수수료 (%)', r.US.fee)}${field('utax', '팔 때 내는 비용 (%)', r.US.tax)}
@@ -440,7 +443,7 @@ const actions = {
     saveRates(checkRates({ KR: { fee: value('#kfee'), tax: value('#ktax') }, US: { fee: value('#ufee'), tax: value('#utax') } }));
     document.activeElement?.blur();
     render();
-    notice('저장했어요. 새로 체결되는 거래부터 적용돼요.');
+    notice('저장했어요. 모의투자는 새로 체결되는 거래부터 적용돼요.');
   },
   resetRates() { localStorage.removeItem(RATES_KEY); render(); notice('기본값으로 되돌렸어요.'); },
   addReal() { state.edit = { market: 'KR', code: null }; render(); scrollTo({ top: 0 }); },
@@ -538,7 +541,7 @@ async function updateApp() {
   sessionStorage.setItem('updated-to', latest.version);
   await (await navigator.serviceWorker?.getRegistration())?.update().catch(() => {});
   // 브라우저에 남은 예전 파일을 새 파일로 바꿔 놓고 다시 연다.
-  await Promise.all(['./', 'app.js', 'ledger.js', 'rates.js', 'real.js', 'style.css'].map((f) => fetch(f, { cache: 'reload' }).catch(() => {})));
+  await Promise.all(['./', 'app.js', 'matrix.js', 'ledger.js', 'rates.js', 'real.js', 'style.css'].map((f) => fetch(f, { cache: 'reload' }).catch(() => {})));
   location.reload();
   return true;
 }

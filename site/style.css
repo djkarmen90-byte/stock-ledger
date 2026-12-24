@@ -1,23 +1,20 @@
 :root {
-  color-scheme: light dark;
-  --bg: #f4f5f7; --card: #fff; --ink: #17191d; --sub: #636973; --line: #e2e4e9;
-  --main: #1f3a5f; --on-main: #fff; --up: #d0312d; --down: #1f6feb; --warn: #fff4d6; --warn-ink: #6b4b00;
+  color-scheme: dark;
+  --bg: #000; --card: rgba(3, 14, 8, .88); --field: #04120a; --ink: #e2ffea; --sub: #93c9a4; --line: rgba(0, 255, 102, .28);
+  --main: #00d45a; --on-main: #001a0a; --up: #ff8079; --down: #7fb6ff; --warn: #2c2503; --warn-ink: #ffe48a; --focus: #7dffab;
 }
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #111317; --card: #1b1e24; --ink: #eef0f3; --sub: #9ba2ae; --line: #2d323b;
-    --main: #a9c7f0; --on-main: #10213a; --up: #ff7b75; --down: #79b0ff; --warn: #3a2f12; --warn-ink: #ffdf94;
-  }
-}
+/* 글자 비 배경. 글씨를 읽는 데 방해되지 않게 어둡게 깐다. */
+#matrix { position: fixed; inset: 0; width: 100%; height: 100%; z-index: -1; opacity: .42; pointer-events: none; }
+html { background: var(--bg); }
 /* 버튼을 빨리 누르거나 두 손가락이 닿아도 화면이 확대되지 않게 스크롤만 허용한다. */
 * { box-sizing: border-box; touch-action: pan-x pan-y; }
 body, button, input { font-family: 'Pretendard Variable', Pretendard, sans-serif; }
 body {
-  margin: 0 auto; max-width: 560px; background: var(--bg); color: var(--ink); line-height: 1.5;
+  margin: 0 auto; max-width: 560px; color: var(--ink); text-shadow: 0 0 4px #000, 0 0 8px #000; line-height: 1.5;
   padding: calc(20px + env(safe-area-inset-top)) 16px calc(96px + env(safe-area-inset-bottom));
   word-break: keep-all; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; -webkit-text-size-adjust: 100%;
 }
-h1 { font-size: 1.375rem; font-weight: 700; margin: 0; }
+h1 { font-size: 1.375rem; font-weight: 700; margin: 0; color: var(--main); text-shadow: 0 0 10px rgba(0, 255, 102, .55), 0 0 4px #000; }
 h2 { font-size: 1.0625rem; font-weight: 700; margin: 28px 0 10px; }
 p { margin: 0; }
 header { margin-bottom: 16px; display: flex; justify-content: space-between; align-items: center; gap: 12px; }
@@ -37,14 +34,14 @@ small { display: block; font-size: .8125rem; font-weight: 500; line-height: 1.35
 .stack { display: grid; gap: 14px; }
 label { display: grid; gap: 6px; font-size: .875rem; font-weight: 600; }
 input[type=text] {
-  width: 100%; font-size: 1.0625rem; color: var(--ink); background: var(--card);
+  width: 100%; font-size: 1.0625rem; color: var(--ink); background: var(--field);
   border: 1px solid var(--line); border-radius: 12px; padding: 13px 14px; min-height: 50px;
 }
-button { font-size: 1rem; font-weight: 600; border-radius: 12px; border: 1px solid var(--line); background: var(--card); color: var(--ink); padding: 12px 14px; min-height: 48px; cursor: pointer; }
+button { font-size: 1rem; font-weight: 600; border-radius: 12px; border: 1px solid var(--line); background: var(--card); color: var(--ink); padding: 12px 14px; min-height: 48px; cursor: pointer; text-shadow: none; }
 button.primary { background: var(--main); color: var(--on-main); border-color: transparent; width: 100%; min-height: 54px; }
 button.wide { width: 100%; }
 button:disabled { opacity: .45; cursor: default; }
-:focus-visible { outline: 3px solid var(--down); outline-offset: 2px; }
+:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
 .seg { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .seg [aria-pressed=true] { background: var(--main); color: var(--on-main); border-color: transparent; }
 .view { margin-bottom: 14px; }
@@ -68,9 +65,9 @@ button.small { min-height: 40px; padding: 6px 14px; font-size: .875rem; flex: no
 .check { display: flex; align-items: center; gap: 10px; min-height: 44px; font-weight: 500; }
 .check input { width: 22px; height: 22px; }
 nav {
-  position: fixed; inset: auto 0 0; background: var(--card); border-top: 1px solid var(--line);
+  position: fixed; inset: auto 0 0; background: #000804; border-top: 1px solid var(--line);
   display: grid; grid-template-columns: repeat(4, 1fr); padding: 6px 8px calc(6px + env(safe-area-inset-bottom));
 }
 nav[hidden] { display: none; }
 nav button { border: 0; background: none; color: var(--sub); padding: 8px 2px; font-size: .9375rem; }
-nav [aria-current=page] { color: var(--ink); font-weight: 700; box-shadow: inset 0 3px 0 -1px var(--ink); border-radius: 0; }
+nav [aria-current=page] { color: var(--main); font-weight: 700; box-shadow: inset 0 3px 0 -1px var(--main); border-radius: 0; }
