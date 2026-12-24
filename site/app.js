@@ -396,6 +396,10 @@ function render() {
   const { kr, us } = state.data;
   $('#basis').textContent = [kr && `국내 ${dayLabel(kr.day)}`, us && `미국 ${dayLabel(us.day)}`].filter(Boolean).join(' · ') + (kr || us ? ' 종가 기준' : '');
   if (!ledger) { startView(); return; }
+  // 설정 화면에서는 같은 자리의 버튼이 내 계좌로 돌아가는 '닫기'가 된다.
+  const inSettings = state.tab === 'settings';
+  $('#settings').textContent = inSettings ? '닫기' : '설정';
+  $('#settings').dataset.tab = inSettings ? 'home' : 'settings';
   document.querySelectorAll('[data-tab]').forEach((b) => (b.dataset.tab === state.tab ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current')));
   const acc = account(ledger);
   ({ home: () => homeView(acc), buy: buyView, sell: () => sellView(acc), history: () => historyView(ledger), settings: settingsView })[state.tab]();
