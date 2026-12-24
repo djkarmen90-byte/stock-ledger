@@ -24,15 +24,16 @@ const saveReal = (list) => localStorage.setItem(REAL_KEY, JSON.stringify(list));
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const num = (n) => Math.round(n).toLocaleString('ko-KR');
 const won = (n) => `${num(n)}원`;
-// 읽기 쉬운 금액: 10000000 → 1천만원, 125000000 → 1억 2천5백만원
+// 읽기 쉬운 금액: 50000000 → 5천만원, 125000000 → 1억 2천5백만원, 200000000000 → 2000억원
 const wonWords = (n) => {
-  const group = (g) => [[1000, '천'], [100, '백']].map(([unit, word]) => {
+  // 만 단위는 천·백으로 딱 떨어질 때만 '2천5백만'처럼 쓰고, 아니면 '5424만'처럼 숫자로 쓴다.
+  const man = (g) => (g % 100 ? g : [[1000, '천'], [100, '백']].map(([unit, word]) => {
     const d = Math.floor(g / unit) % 10;
     return d ? d + word : '';
-  }).join('') + (g % 100 || '');
+  }).join(''));
   const parts = [[1e12, '조'], [1e8, '억'], [1e4, '만']].map(([unit, word]) => {
     const g = Math.floor(n / unit) % 1e4;
-    return g ? group(g) + word : '';
+    return g ? (word === '만' ? man(g) : g) + word : '';
   });
   if (n % 1e4) parts.push(num(n % 1e4));
   return n ? `${parts.filter(Boolean).join(' ')}원` : '';
