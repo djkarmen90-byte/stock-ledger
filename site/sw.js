@@ -11,7 +11,8 @@ self.addEventListener('fetch', (e) => {
     const saved = await cache.match(e.request);
     if (isFont && saved) return saved;
     try {
-      const fresh = await fetch(e.request);
+      // 브라우저가 따로 저장해 둔 예전 파일을 쓰지 않고, 바뀐 게 있는지 항상 서버에 묻는다.
+      const fresh = await fetch(e.request, { cache: 'no-cache' });
       if (fresh.ok) await cache.put(e.request, fresh.clone());
       return fresh.ok ? fresh : saved ?? fresh;
     } catch (err) {

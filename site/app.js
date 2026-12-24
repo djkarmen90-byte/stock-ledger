@@ -6,6 +6,7 @@ import { parseHoldings, putHolding, valueHolding } from './real.js';
 const KEY = 'stock-ledger';
 const REAL_KEY = 'stock-ledger-real';
 const VIEW_KEY = 'stock-ledger-view';
+const VERSION = '__VERSION__'; // 배포할 때 version.json과 같은 값으로 바뀐다.
 const $ = (s) => document.querySelector(s);
 const main = $('#main');
 const state = { tab: 'home', market: 'KR', buyCode: null, sellCode: null, edit: null, data: {}, books: {}, loaded: false };
@@ -493,6 +494,19 @@ document.addEventListener('change', async (e) => {
   }
 });
 
+// 새 버전이 올라왔으면 앱을 다시 불러온다. 같은 버전으로는 한 번만 시도해서 되풀이되지 않게 한다.
+async function updateApp() {
+  if (VERSION.startsWith('__')) return false;
+  const latest = await fetch('version.json', { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+  if (!latest || latest.version === VERSION || sessionStorage.getItem('updated-to') === latest.version) return false;
+  sessionStorage.setItem('updated-to', latest.version);
+  await (await navigator.serviceWorker?.getRegistration())?.update().catch(() => {});
+  // 브라우저에 남은 예전 파일을 새 파일로 바꿔 놓고 다시 연다.
+  await Promise.all(['./', 'app.js', 'ledger.js', 'real.js', 'style.css'].map((f) => fetch(f, { cache: 'reload' }).catch(() => {})));
+  location.reload();
+  return true;
+}
+
 // 새 종가를 받고 대기 주문을 체결한다. 입력 중인 화면은 건드리지 않는다.
 async function refresh() {
   await loadPrices();
@@ -504,6 +518,7 @@ async function refresh() {
 // 앱을 다시 열었을 때도 새로 받는다.
 document.addEventListener('visibilitychange', async () => {
   if (document.visibilityState !== 'visible' || !state.loaded) return;
+  if (!state.edit && !document.activeElement?.matches('input') && ['home', 'history'].includes(state.tab) && await updateApp()) return;
   await refresh();
 });
 
@@ -512,4 +527,5 @@ await loadPrices();
 const filled = await settle();
 render();
 showResults(filled);
+updateApp();
 if (load() && !state.books.KR && !state.books.US) notice('종가를 받지 못했어요. 인터넷 연결을 확인해 주세요.', true);
