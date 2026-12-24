@@ -21,7 +21,8 @@ html { background: var(--bg); }
 body, button, input { font-family: 'Pretendard Variable', Pretendard, sans-serif; }
 body {
   margin: 0 auto; max-width: 560px; color: var(--ink); text-shadow: 0 0 4px #000, 0 0 8px #000; line-height: 1.5;
-  padding: calc(20px + env(safe-area-inset-top)) 16px calc(96px + env(safe-area-inset-bottom));
+  /* 아이폰(iOS 26부터)이 화면 맨 위 약 43px을 자동으로 흐리게 해서, 제목은 그 아래에서 시작한다. */
+  padding: calc(48px + env(safe-area-inset-top)) 16px calc(96px + env(safe-area-inset-bottom));
   word-break: keep-all; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; -webkit-text-size-adjust: 100%;
 }
 h1 { font-size: 1.375rem; font-weight: 700; margin: 0; color: var(--main); text-shadow: 0 0 5px rgba(0, 255, 102, .35); }
