@@ -37,6 +37,14 @@ const wonWords = (n) => {
   if (n % 1e4) parts.push(num(n % 1e4));
   return n ? `${parts.filter(Boolean).join(' ')}원` : '';
 };
+// 1천만원 이상이면 읽기 쉬운 금액을 덧붙인다. 만원 아래는 반올림하고 '약'을 붙인다.
+const aboutWords = (n) => {
+  const size = Math.abs(Math.round(n)), near = Math.round(size / 1e4) * 1e4;
+  return size >= 1e7 ? `${near === size ? '' : '약 '}${n < 0 ? '-' : ''}${wonWords(near)}` : '';
+};
+const withWords = (text, n) => text + (aboutWords(n) && `<small>${aboutWords(n)}</small>`); // 숫자 아래에
+const wonBox = (n) => withWords(won(n), n);
+const wonLine = (n) => won(n) + (aboutWords(n) && ` (${aboutWords(n)})`); // 문장 안에
 const signed = (n) => `${n > 0 ? '+' : ''}${won(n)}`;
 const usd = (n) => '$' + n.toLocaleString('en-US', n >= 1
   ? { minimumFractionDigits: 2, maximumFractionDigits: 2 } : { minimumFractionDigits: 4, maximumFractionDigits: 4 });
@@ -45,7 +53,7 @@ const rate = (fx) => `${fx.toLocaleString('ko-KR', { minimumFractionDigits: 2, m
 const change = (amount, base) => {
   const pct = base ? (amount / base) * 100 : 0;
   const css = amount > 0 ? 'up' : amount < 0 ? 'down' : '';
-  return `<span class="${css}">${signed(amount)} (${pct > 0 ? '+' : ''}${pct.toFixed(2)}%)</span>`;
+  return `<span class="${css}">${signed(amount)} (${pct > 0 ? '+' : ''}${pct.toFixed(2)}%)${aboutWords(amount) && `<small>${aboutWords(amount)}</small>`}</span>`;
 };
 const dayLabel = (day) => {
   const d = new Date(`${day}T00:00:00Z`);
@@ -151,7 +159,7 @@ const closeLabel = (market, at) => `${market === 'US' ? '미국 ' : ''}${dayLabe
 
 const waitingCards = (ledger) => orders(ledger).map((o) => `<section class="card">
     <div class="row"><b>${esc(o.name)}</b><b class="${o.side === 'buy' ? 'up' : 'down'}">${num(o.qty)}주 ${o.side === 'buy' ? '사기' : '팔기'}</b></div>
-    <div class="row foot"><span class="sub">${closeLabel(o.market, new Date(o.at))}로 체결 예정<br>(휴장일이면 다음 거래일) · 예상 ${won(o.estimate)}</span>
+    <div class="row foot"><span class="sub">${closeLabel(o.market, new Date(o.at))}로 체결 예정<br>(휴장일이면 다음 거래일)<br>예상 ${wonLine(o.estimate)}</span>
       <button class="small" data-cancel="${o.id}" aria-label="${esc(o.name)} 주문 취소">취소</button></div></section>`).join('');
 
 const valueOf = (h) => {
@@ -207,12 +215,12 @@ function realView() {
   const known = items.filter((i) => i.v);
   const value = known.reduce((s, i) => s + i.v.value, 0), cost = known.reduce((s, i) => s + i.v.cost, 0);
   main.innerHTML = `${viewSwitch('real')}
-    ${items.length ? `<section class="card"><p class="sub">평가 금액</p><p class="total">${won(value)}</p><p>${change(value - cost, cost)}</p>
-      <div class="rows">${summaryRow('산 금액', won(cost))}</div></section>`
+    ${items.length ? `<section class="card"><p class="sub">평가 금액</p><p class="total">${wonBox(value)}</p><p>${change(value - cost, cost)}</p>
+      <div class="rows">${summaryRow('산 금액', wonBox(cost))}</div></section>`
     : '<p class="note">증권사에서 실제로 가진 주식의 수량과 평단가를 넣으면 수익률을 보여 드려요. 모의투자 현금과는 섞이지 않아요.</p>'}
     <button class="primary" data-act="addReal">보유 주식 추가</button>
     ${items.length ? '<h2>보유 종목</h2>' : ''}
-    ${items.map(({ h, q, v }) => `<section class="card"><div class="row"><b>${esc(h.name)}</b><b>${v ? won(v.value) : '환율 없음'}</b></div>
+    ${items.map(({ h, q, v }) => `<section class="card"><div class="row"><b>${esc(h.name)}</b><b>${v ? wonBox(v.value) : '환율 없음'}</b></div>
       <div class="row"><span class="sub">${qtyText(h.qty)}주 · 평단 ${avgText(h.avg, h.market)}</span><span>${v ? change(v.value - v.cost, v.cost) : ''}</span></div>
       <div class="row foot"><span class="sub">${q ? basisOf(q, h.market) : '종가가 없어 평단가로 계산했어요.'}</span><button class="small" data-edit="${esc(h.code)}" aria-label="${esc(h.name)} 수정">수정</button></div></section>`).join('')}
     ${items.some(({ h }) => h.market === 'US' && !h.fx) ? '<p class="sub">산 환율을 넣지 않은 미국 종목은 지금 환율로 계산해서 환율 손익이 빠져 있어요.</p>' : ''}`;
@@ -246,7 +254,7 @@ const formHolding = () => ({
 function preview() {
   const h = formHolding(), q = quote(h.code, h.market), v = h.qty > 0 && h.avg > 0 && q && valueHolding(h, q.price, state.data.fx?.rate);
   $('#preview').innerHTML = !v ? '' : `<p class="sub">${basisOf(q, h.market)}</p>
-    <div class="row"><span class="sub">평가 금액</span><b>${won(v.value)}</b></div><div class="row"><span class="sub">손익</span>${change(v.value - v.cost, v.cost)}</div>
+    <div class="row"><span class="sub">평가 금액</span><b>${wonBox(v.value)}</b></div><div class="row"><span class="sub">손익</span>${change(v.value - v.cost, v.cost)}</div>
     ${h.market === 'US' && h.avg > q.price * 50 ? '<p class="note warn">평단가가 지금 가격보다 훨씬 커요. 원이 아니라 달러로 넣었는지 확인해 주세요.</p>' : ''}`;
 }
 
@@ -257,14 +265,14 @@ function homeView(acc) {
   const stock = holdings.reduce((sum, h) => sum + valueOf(h), 0);
   const total = acc.cash + stock, ledger = load(), free = available(ledger).cash;
   const row = summaryRow;
-  main.innerHTML = `${viewSwitch('mock')}<section class="card"><p class="sub">총자산</p><p class="total">${won(total)}</p>
+  main.innerHTML = `${viewSwitch('mock')}<section class="card"><p class="sub">총자산</p><p class="total">${wonBox(total)}</p>
     <p>${change(total - acc.start, acc.start)}</p>
-    <div class="rows">${row('현금', won(acc.cash))}${acc.cash > free ? row('주문에 묶인 현금(예상)', won(acc.cash - free)) : ''}${row('주식', won(stock))}${row('팔아서 확정한 손익', signed(acc.realized))}${row('시작 금액', won(acc.start))}</div></section>
+    <div class="rows">${row('현금', wonBox(acc.cash))}${acc.cash > free ? row('주문에 묶인 현금(예상)', wonBox(acc.cash - free)) : ''}${row('주식', wonBox(stock))}${row('팔아서 확정한 손익', withWords(signed(acc.realized), acc.realized))}${row('시작 금액', wonBox(acc.start))}</div></section>
     ${orders(ledger).length ? `<h2>대기 중인 주문</h2>${waitingCards(ledger)}` : ''}
     <h2>보유 종목</h2>
     ${holdings.map((h) => {
       const q = quote(h.code, h.market), value = valueOf(h);
-      return `<section class="card"><div class="row"><b>${esc(h.name)}</b><b>${won(value)}</b></div>
+      return `<section class="card"><div class="row"><b>${esc(h.name)}</b><b>${wonBox(value)}</b></div>
         <div class="row"><span class="sub">${num(h.qty)}주 · 평균 ${money(h.localCost / h.qty, h.market)}</span><span>${change(value - h.cost, h.cost)}</span></div>
         <p class="sub">${q ? basisOf(q, h.market) : '종가가 없어 마지막 거래 가격으로 계산했어요.'}</p></section>`;
     }).join('') || '<p class="note">아직 가진 주식이 없어요. ‘사기’에서 첫 종목을 골라 보세요.</p>'}
@@ -339,10 +347,10 @@ function updateSum(side) {
   }
   const amount = toWon(qty, c.q.price, c.q.fx);
   if (side === 'buy') {
-    $('#sum').innerHTML = `<div class="row"><span class="sub">예상 금액</span><b>${won(amount)}</b></div><div class="row"><span class="sub">주문 뒤 쓸 수 있는 현금</span><span>${won(c.free.cash - amount)}</span></div>`;
+    $('#sum').innerHTML = `<div class="row"><span class="sub">예상 금액</span><b>${wonBox(amount)}</b></div><div class="row"><span class="sub">주문 뒤 쓸 수 있는 현금</span><span>${wonBox(c.free.cash - amount)}</span></div>`;
   } else {
     const cost = c.h.cost * qty / c.h.qty;
-    $('#sum').innerHTML = `<div class="row"><span class="sub">예상 금액</span><b>${won(amount)}</b></div><div class="row"><span class="sub">예상 손익</span>${change(amount - cost, cost)}</div>`;
+    $('#sum').innerHTML = `<div class="row"><span class="sub">예상 금액</span><b>${wonBox(amount)}</b></div><div class="row"><span class="sub">예상 손익</span>${change(amount - cost, cost)}</div>`;
   }
 }
 
@@ -350,7 +358,7 @@ function historyView(ledger) {
   const when = (at) => new Date(at).toLocaleString('ko-KR', { month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
   main.innerHTML = `${orders(ledger).length ? `<h2 class="first">대기 중인 주문</h2>${waitingCards(ledger)}<h2>체결된 거래</h2>` : ''}
     ${ledger.trades.map((t, i) => [t, i]).reverse().map(([t, i]) => `<section class="card">
-      <div class="row"><b>${esc(t.name)}</b><b>${won(t.amount)}</b></div>
+      <div class="row"><b>${esc(t.name)}</b><b>${wonBox(t.amount)}</b></div>
       <div class="row"><span class="sub">${num(t.qty)}주 × ${money(t.price, t.market)}${t.market === 'US' ? ` × ${rate(t.fx)}` : ''}</span><span class="${t.side === 'buy' ? 'up' : 'down'}">${t.side === 'buy' ? '샀어요' : '팔았어요'}</span></div>
       ${t.ordered ? `<p class="sub">${dayLabel(t.day)} 종가 · ${when(t.at)} 주문</p>`
         : `<div class="row foot"><span class="sub">${dayLabel(t.day)} 종가 · 바로 체결된 예전 거래</span><button class="small" data-remove="${i}" aria-label="${esc(t.name)} 거래 지우기">지우기</button></div>`}</section>`).join('') || '<p class="note">아직 거래가 없어요.</p>'}
@@ -484,7 +492,7 @@ document.addEventListener('change', async (e) => {
       state.restoring = l;
       if (!load()) { actions.replace(); return; }
       notice('');
-      $('#notice').innerHTML = `<div class="note stack"><p>지금 장부를 지우고 백업 내용(시작 금액 ${won(l.start)}, 거래 ${num(l.trades.length)}건${l.real ? `, 실제 보유 ${num(l.real.length)}종목` : ''})으로 바꿀까요?</p>
+      $('#notice').innerHTML = `<div class="note stack"><p>지금 장부를 지우고 백업 내용(시작 금액 ${wonLine(l.start)}, 거래 ${num(l.trades.length)}건${l.real ? `, 실제 보유 ${num(l.real.length)}종목` : ''})으로 바꿀까요?</p>
         <div class="seg"><button data-act="cancel">취소</button><button data-act="replace">바꾸기</button></div></div>`;
       scrollTo({ top: 0 });
     } catch (err) {
