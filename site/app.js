@@ -565,6 +565,54 @@ document.addEventListener('visibilitychange', async () => {
   await refresh();
 });
 
+// 화면을 아래로 당겼다 놓으면 새로고침한다. 홈 화면에 추가한 앱에는 이 기능이 없어서 직접 만든다.
+const PULL = 60; // 이만큼(px) 내려오면 새로고침
+const pull = { from: null, height: 0, busy: false };
+const showPull = (height, text = '') => {
+  pull.height = height;
+  $('#pull').style.height = `${height}px`;
+  if ($('#pull').textContent !== text) $('#pull').textContent = text;
+};
+const canPull = () => !pull.busy && state.loaded && load() && !state.edit && ['home', 'history'].includes(state.tab) && scrollY <= 0;
+
+function dragPull(e) {
+  const dx = e.touches[0].clientX - pull.from.x, dy = e.touches[0].clientY - pull.from.y;
+  // 위로 밀거나 옆으로 밀거나 두 손가락이면 평소처럼 움직이게 둔다.
+  if (e.touches.length > 1 || (!pull.height && (dy <= 0 || Math.abs(dx) > dy))) return endPull();
+  if (e.cancelable) e.preventDefault();
+  const height = Math.max(1, Math.min(dy * 0.5, PULL + 20));
+  showPull(height, height >= PULL ? '놓으면 새로고침' : '당겨서 새로고침');
+}
+function endPull() {
+  removeEventListener('touchmove', dragPull);
+  pull.from = null;
+  if (!pull.busy) showPull(0);
+}
+async function dropPull() {
+  if (!pull.from) return;
+  const go = pull.height >= PULL;
+  pull.busy = go;
+  endPull();
+  if (!go) return;
+  showPull(PULL - 16, '새 종가 확인 중…');
+  try {
+    // 너무 빨리 끝나면 확인했는지 알 수 없어서 잠깐은 보여 준다.
+    const [updating] = await Promise.all([updateApp(), new Promise((done) => setTimeout(done, 500))]);
+    if (updating) return;
+    if (!navigator.onLine) return notice('인터넷이 끊겨 있어요. 연결한 뒤 다시 당겨 주세요.', true);
+    notice(''); // 체결 소식이 있으면 refresh가 다시 채운다.
+    await refresh();
+    if (!$('#notice').textContent) notice(`새로고침했어요. ${$('#basis').textContent}이에요.`);
+  } finally { pull.busy = false; showPull(0); }
+}
+addEventListener('touchstart', (e) => {
+  if (e.touches.length > 1 || !canPull()) return;
+  pull.from = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+  addEventListener('touchmove', dragPull, { passive: false }); // 당길 때만 붙여서 평소 스크롤은 느려지지 않는다.
+}, { passive: true });
+addEventListener('touchend', dropPull);
+addEventListener('touchcancel', endPull);
+
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 await loadPrices();
 const filled = await settle();

@@ -22,7 +22,7 @@ body, button, input { font-family: 'Pretendard Variable', Pretendard, sans-serif
 body {
   margin: 0 auto; max-width: 560px; color: var(--ink); text-shadow: 0 0 4px #000, 0 0 8px #000; line-height: 1.5;
   /* 아이폰(iOS 26부터)이 화면 맨 위를 자동으로 흐리게 해서, 제목을 조금 내려 둔다. */
-  padding: calc(32px + env(safe-area-inset-top)) 16px calc(96px + env(safe-area-inset-bottom));
+  padding: calc(26px + env(safe-area-inset-top)) 16px calc(96px + env(safe-area-inset-bottom));
   word-break: keep-all; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; -webkit-text-size-adjust: 100%;
 }
 h1 { font-size: 1.375rem; font-weight: 700; margin: 0; color: var(--main); text-shadow: 0 0 5px rgba(0, 255, 102, .35); }
@@ -93,3 +93,5 @@ main > p.note.warn, .stack > p.note.warn { background: var(--warn); }
 header { position: relative; z-index: 10; }
 h1, #basis { width: fit-content; background: #000; }
 #basis { color: var(--ink); text-shadow: none; }
+/* 당겨서 새로고침 */
+#pull { height: 0; overflow: hidden; display: flex; align-items: center; justify-content: center; color: var(--main); font-size: .875rem; font-weight: 600; }
