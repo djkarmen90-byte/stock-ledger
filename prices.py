@@ -6,8 +6,12 @@ FinanceDataReader의 DataReader(네이버)는 종가에 장 마감 뒤 거래가
 그래서 종가는 FinanceDataReader 프로젝트가 올려 두는 거래소 자료에서 읽습니다.
 이 자료는 장중 값이거나 다른 날짜의 값일 때가 있어, DataReader의 거래일·시가·거래량으로 검증합니다.
 
+[국내 ETF]
+StockListing('ETF/KR')(네이버)로 전 종목을 한 번에 받습니다. 목록에 날짜가 없어서 DataReader의 날짜별 종가와
+맞춰 보고 어느 날의 종가인지 정합니다.
+
 [미국]
-네이버 증권의 미국 종목 목록에서 정규장 종가를 한 번에 받습니다. 장이 열려 있을 때는 받지 않습니다.
+네이버 증권의 미국 주식·ETF 목록에서 정규장 종가를 한 번에 받습니다. 장이 열려 있을 때는 받지 않습니다.
 
 [환율]
 DataReader(야후)의 원/달러 환율 중 하루가 끝난 마지막 값을 씁니다.
@@ -30,8 +34,13 @@ KRX_URL = (
 )
 CHECK_CODES = ["005930", "000660"]  # 매일 거래가 많은 삼성전자, SK하이닉스
 MARKET_CLOSED = time(15, 40)
-US_LIST_URL = "https://api.stock.naver.com/stock/exchange/{}/marketValue"
-US_EXCHANGES = ["NASDAQ", "NYSE", "AMEX"]
+CHECK_ETFS = ["069500", "360750", "133690"]  # KODEX 200, TIGER 미국S&P500, TIGER 미국나스닥100
+US_LISTS = [
+    "https://api.stock.naver.com/stock/exchange/NASDAQ/marketValue",
+    "https://api.stock.naver.com/stock/exchange/NYSE/marketValue",
+    "https://api.stock.naver.com/stock/exchange/AMEX/marketValue",
+    "https://api.stock.naver.com/etf/marketValue",
+]
 LOOKBACK_DAYS = 12
 
 
@@ -107,6 +116,31 @@ def official_close(now=None):
     raise PriceError("확정된 종가를 찾지 못했어요. 잠시 뒤 다시 시도해 주세요.")
 
 
+def kr_etfs(now=None):
+    """(기준일, 국내 ETF 종가 표). 확정된 가장 최근 거래일의 값입니다."""
+    now = now or datetime.now(KST)
+    today = now.strftime("%Y-%m-%d")
+    start = (now - timedelta(days=30)).strftime("%Y-%m-%d")
+    try:
+        with ThreadPoolExecutor(3) as pool:
+            closes = list(pool.map(lambda c: read_market(c, start)["Close"], CHECK_ETFS))
+        etfs = fdr.StockListing("ETF/KR").set_index("Symbol")
+    except Exception as e:
+        raise PriceError("국내 ETF 목록을 받지 못했어요.") from e
+
+    def is_close_of(price, day):
+        return all(day in c.index and price.get(code) == c[day] for code, c in zip(CHECK_ETFS, closes))
+
+    last, before = closes[0].index[-1], closes[0].index[-2]
+    finished = last.strftime("%Y-%m-%d") < today or now.time() >= MARKET_CLOSED
+    price, previous = etfs["Price"], etfs["Price"] - etfs["Change"]
+    if finished and is_close_of(price, last):
+        return last.strftime("%Y-%m-%d"), _book(etfs["Name"], price)
+    if is_close_of(previous, before):  # 장중이면 '현재가 - 전일 대비'가 전날 종가다.
+        return before.strftime("%Y-%m-%d"), _book(etfs["Name"], previous)
+    raise PriceError("국내 ETF 종가의 날짜를 확인하지 못했어요.")
+
+
 def _last_close(symbol, last_day):
     """last_day까지의 마지막 (날짜, 종가)."""
     start = (last_day - timedelta(days=20)).strftime("%Y-%m-%d")
@@ -127,12 +161,12 @@ def usd_krw(now=None):
 
 
 def us_prices():
-    """(기준일, 미국 종목별 달러 종가 표). 시가총액이 큰 순서입니다."""
+    """(기준일, 미국 주식·ETF의 달러 종가 표). 시가총액이 큰 순서입니다."""
     session = requests.Session()  # 연결을 재사용해야 100쪽 넘는 목록을 빨리 받는다.
 
     def page(job):
         r = session.get(
-            US_LIST_URL.format(job[0]), params={"page": job[1], "pageSize": 60},
+            job[0], params={"page": job[1], "pageSize": 60},
             headers={"User-Agent": "Mozilla/5.0"}, timeout=20,
         )
         r.raise_for_status()
@@ -140,15 +174,15 @@ def us_prices():
 
     try:
         with ThreadPoolExecutor(6) as pool:
-            pages = list(pool.map(page, [(e, 1) for e in US_EXCHANGES]))
+            pages = list(pool.map(page, [(url, 1) for url in US_LISTS]))
             rest = [
-                (e, n) for e, first in zip(US_EXCHANGES, pages)
+                (url, n) for url, first in zip(US_LISTS, pages)
                 for n in range(2, math.ceil(first["totalCount"] / 60) + 1)
             ]
             pages += pool.map(page, rest)
     except Exception as e:
         raise PriceError("미국 종목 목록을 받지 못했어요.") from e
-    return us_book([s for p in pages for s in p["stocks"]])
+    return us_book([s for p in pages for s in p.get("stocks") or p.get("etfs") or []])
 
 
 def us_book(stocks):
@@ -158,7 +192,7 @@ def us_book(stocks):
         except (AttributeError, ValueError):  # 값이 없으면 None이나 '-'로 온다.
             return 0.0
 
-    # 보통주(AAPL, BRK B)만 쓴다.
+    # 보통주와 ETF(AAPL, BRK B, SPY)만 쓰고 우선주나 유닛은 뺀다.
     stocks = [s for s in stocks if re.fullmatch(r"[A-Z]+( [A-Z])?", s["symbolCode"]) and s["localTradedAt"]]
     if not stocks:
         raise PriceError("미국 종목 목록이 비어 있어요.")

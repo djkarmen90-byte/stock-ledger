@@ -23,7 +23,8 @@ def fx_json(result):
 
 JOBS = {
     "kr.json": lambda: book_json(prices.official_close(), 2000),
-    "us.json": lambda: book_json(prices.us_prices(), 5000),
+    "kr_etf.json": lambda: book_json(prices.kr_etfs(), 800),
+    "us.json": lambda: book_json(prices.us_prices(), 10000),
     "fx.json": lambda: fx_json(prices.usd_krw()),
 }
 

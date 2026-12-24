@@ -1,9 +1,12 @@
 import { LedgerError, account, maxBuyable, open, parseBackup, toWon, trade } from './ledger.js';
+import { parseHoldings, putHolding, valueHolding } from './real.js';
 
 const KEY = 'stock-ledger';
+const REAL_KEY = 'stock-ledger-real';
+const VIEW_KEY = 'stock-ledger-view';
 const $ = (s) => document.querySelector(s);
 const main = $('#main');
-const state = { tab: 'home', market: 'KR', buyCode: null, sellCode: null, data: {}, loaded: false };
+const state = { tab: 'home', market: 'KR', buyCode: null, sellCode: null, edit: null, data: {}, books: {}, loaded: false };
 
 // ---- 저장
 const load = () => {
@@ -11,6 +14,8 @@ const load = () => {
   return text ? JSON.parse(text) : null;
 };
 const save = (ledger) => localStorage.setItem(KEY, JSON.stringify(ledger));
+const loadReal = () => JSON.parse(localStorage.getItem(REAL_KEY) ?? '[]');
+const saveReal = (list) => localStorage.setItem(REAL_KEY, JSON.stringify(list));
 
 // ---- 표시
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -32,6 +37,15 @@ const dayLabel = (day) => {
 };
 const basisOf = (q, market) =>
   `${dayLabel(q.day)} 종가 ${money(q.price, market)}${market === 'US' ? ` · 1달러 ${rate(q.fx)}` : ''}`;
+const qtyText = (n) => n.toLocaleString('ko-KR', { maximumFractionDigits: 6 });
+const avgText = (n, market) => (market === 'US' ? usd(n) : `${n.toLocaleString('ko-KR', { maximumFractionDigits: 2 })}원`);
+// 소수점까지 받는 입력칸. 글자를 다듬어 돌려주는 것과 숫자로 바꾸는 것.
+const decimalText = (s) => {
+  const [int, ...rest] = String(s).replace(/[^\d.]/g, '').split('.');
+  const head = int ? Number(int).toLocaleString('ko-KR', { maximumFractionDigits: 0 }) : rest.length ? '0' : '';
+  return rest.length ? `${head}.${rest.join('').slice(0, 6)}` : head;
+};
+const decimal = (s) => Number(String(s).replace(/,/g, '') || 0);
 const digits = (s) => Number(String(s).replace(/[^\d]/g, '') || 0);
 
 let noticeTimer;
@@ -44,25 +58,31 @@ function notice(text, warn = false) {
 
 // ---- 종가
 async function loadPrices() {
-  await Promise.all(['kr', 'us', 'fx'].map(async (name) => {
+  await Promise.all(['kr', 'kr_etf', 'us', 'fx'].map(async (name) => {
     try {
       const r = await fetch(`data/${name}.json`, { cache: 'no-cache' });
       if (!r.ok) return;
       const json = await r.json();
-      // 시가총액 순서가 유지되도록 객체 대신 Map을 쓴다. (객체는 숫자 모양 코드를 앞으로 옮긴다)
-      if (json.stocks) json.stocks = new Map(json.stocks.map(([code, stockName, price]) => [code, [stockName, price]]));
       state.data[name] = json;
     } catch { /* 이미 받은 종가가 있으면 계속 쓴다. */ }
   }));
+  state.books = { KR: toBook(state.data.kr, state.data.kr_etf), US: toBook(state.data.us) };
   state.loaded = true;
 }
 
-const book = (market) => state.data[market === 'US' ? 'us' : 'kr'];
+// 종목 코드 → { name, price, day }. 시가총액 순서가 유지되도록 객체 대신 Map을 쓴다.
+// (객체는 숫자 모양 코드를 앞으로 옮긴다)
+function toBook(...files) {
+  const all = files.filter(Boolean).flatMap((f) => f.stocks.map(([code, name, price]) => [code, { name, price, day: f.day }]));
+  return all.length ? new Map(all) : null;
+}
+
+const book = (market) => state.books[market];
 
 function quote(code, market) {
-  const stock = book(market)?.stocks.get(code);
+  const stock = book(market)?.get(code);
   const fx = market === 'US' ? state.data.fx?.rate : 1;
-  return stock && fx ? { day: book(market).day, price: stock[1], fx } : null;
+  return stock && fx ? { day: stock.day, price: stock.price, fx } : null;
 }
 
 const valueOf = (h) => {
@@ -71,18 +91,19 @@ const valueOf = (h) => {
 };
 
 function search(market, text) {
-  const words = text.trim().toLowerCase();
-  const stocks = book(market)?.stocks;
-  if (!words || !stocks) return [];
-  const best = [], rest = [];
+  // 띄어쓰기가 달라도 찾는다. 'kodex200', 'tiger s&p' 모두 된다.
+  const words = text.toLowerCase().split(/\s+/).filter(Boolean), joined = words.join('');
+  const stocks = book(market);
+  if (!joined || !stocks) return [];
+  const exact = [], best = [], rest = [];
   // 자료가 시가총액 순서라, 같은 조건이면 큰 회사가 먼저 나온다.
-  for (const [code, [name]] of stocks) {
-    const c = code.toLowerCase(), n = name.toLowerCase();
-    if (c === words || n === words) best.unshift(code);
-    else if (n.startsWith(words) || c.startsWith(words)) best.push(code);
-    else if (n.includes(words)) rest.push(code);
+  for (const [code, { name }] of stocks) {
+    const c = code.toLowerCase(), n = name.toLowerCase().replace(/\s+/g, '');
+    if (c === joined || n === joined) exact.push(code);
+    else if (c.startsWith(joined)) best.push(code);
+    else if (words.every((w) => n.includes(w))) (n.startsWith(words[0]) ? best : rest).push(code);
   }
-  return [...best, ...rest].slice(0, 12);
+  return [...exact, ...best, ...rest].slice(0, 30);
 }
 
 // ---- 화면
@@ -99,17 +120,75 @@ const restoreButton = '<button class="wide" data-act="restore">백업 파일 불
 
 function startView() {
   main.innerHTML = `<div class="stack">${installHint()}
-    <p>가상의 돈으로 국내·미국 주식을 사고팔아 보는 장부예요. 얼마로 시작할까요?</p>
+    <p>가상의 돈으로 국내·미국 주식과 ETF를 사고팔아 보는 장부예요. 얼마로 시작할까요?</p>
     <label>시작 금액 (원)<input type="text" id="start" inputmode="numeric" autocomplete="off" value="10,000,000"></label>
     <button class="primary" data-act="start">시작하기</button>${restoreButton}</div>`;
 }
 
+const viewSwitch = (view) => `<div class="seg view">
+  <button data-view="mock" aria-pressed="${view === 'mock'}">모의투자</button>
+  <button data-view="real" aria-pressed="${view === 'real'}">실제 보유</button></div>`;
+const summaryRow = (k, v) => `<div class="row"><span class="sub">${k}</span><span>${v}</span></div>`;
+
+function realView() {
+  const items = loadReal().map((h) => {
+    const q = quote(h.code, h.market);
+    return { h, q, v: valueHolding(h, q?.price, state.data.fx?.rate) };
+  }).sort((a, b) => (b.v?.value ?? 0) - (a.v?.value ?? 0));
+  const known = items.filter((i) => i.v);
+  const value = known.reduce((s, i) => s + i.v.value, 0), cost = known.reduce((s, i) => s + i.v.cost, 0);
+  main.innerHTML = `${viewSwitch('real')}
+    ${items.length ? `<section class="card"><p class="sub">평가 금액</p><p class="total">${won(value)}</p><p>${change(value - cost, cost)}</p>
+      <div class="rows">${summaryRow('산 금액', won(cost))}</div></section>`
+    : '<p class="note">증권사에서 실제로 가진 주식의 수량과 평단가를 넣으면 수익률을 보여 드려요. 모의투자 현금과는 섞이지 않아요.</p>'}
+    <button class="primary" data-act="addReal">보유 주식 추가</button>
+    ${items.length ? '<h2>보유 종목</h2>' : ''}
+    ${items.map(({ h, q, v }) => `<section class="card"><div class="row"><b>${esc(h.name)}</b><b>${v ? won(v.value) : '환율 없음'}</b></div>
+      <div class="row"><span class="sub">${qtyText(h.qty)}주 · 평단 ${avgText(h.avg, h.market)}</span><span>${v ? change(v.value - v.cost, v.cost) : ''}</span></div>
+      <div class="row foot"><span class="sub">${q ? basisOf(q, h.market) : '종가가 없어 평단가로 계산했어요.'}</span><button class="small" data-edit="${esc(h.code)}" aria-label="${esc(h.name)} 수정">수정</button></div></section>`).join('')}
+    ${items.some(({ h }) => h.market === 'US' && !h.fx) ? '<p class="sub">산 환율을 넣지 않은 미국 종목은 지금 환율로 계산해서 환율 손익이 빠져 있어요.</p>' : ''}`;
+}
+
+function realForm() {
+  const e = state.edit, us = e.market === 'US', saved = loadReal().find((h) => h.code === e.code);
+  const name = e.code && (book(e.market)?.get(e.code)?.name ?? saved?.name);
+  main.innerHTML = `<div class="stack"><h2 class="first">${saved ? '보유 주식 수정' : '보유 주식 추가'}</h2>
+    ${e.code ? `<div class="card row pick"><b>${esc(name)}</b><span class="sub">${esc(e.code)}</span></div>
+      <label>수량 (주)<input type="text" id="rqty" data-decimal inputmode="decimal" autocomplete="off" placeholder="예: 10" value="${saved ? decimalText(saved.qty) : ''}"></label>
+      <label>평단가 (${us ? '달러' : '원'})<input type="text" id="ravg" data-decimal inputmode="decimal" autocomplete="off" placeholder="${us ? '예: 210.5' : '예: 71,200'}" value="${saved ? decimalText(saved.avg) : ''}"></label>
+      ${us ? `<label>산 환율 (원, 몰라도 돼요)<input type="text" id="rfx" data-decimal inputmode="decimal" autocomplete="off" placeholder="비우면 지금 환율로 계산" value="${saved?.fx ? decimalText(saved.fx) : ''}"></label>` : ''}
+      <div id="preview"></div>
+      <button class="primary" data-act="saveReal">저장</button>
+      ${saved ? '<button class="wide" data-act="deleteReal">이 종목 삭제</button>' : ''}`
+    : `<div class="seg"><button data-market="KR" aria-pressed="${!us}">국내</button><button data-market="US" aria-pressed="${us}">미국</button></div>
+      <label>종목<input type="text" id="search" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="종목 이름이나 코드로 검색"></label>
+      <div id="found"></div>${book(e.market) ? '' : '<p class="note warn">종목 목록을 받지 못했어요. 인터넷 연결을 확인해 주세요.</p>'}`}
+    <button class="wide" data-act="closeReal">취소</button></div>`;
+  if (e.code) preview();
+}
+
+const formHolding = () => ({
+  code: state.edit.code, market: state.edit.market,
+  name: book(state.edit.market)?.get(state.edit.code)?.name ?? loadReal().find((h) => h.code === state.edit.code)?.name,
+  qty: decimal($('#rqty').value), avg: decimal($('#ravg').value), fx: decimal($('#rfx')?.value ?? '') || null,
+});
+
+// 저장하기 전에 손익을 미리 보여 줘서 잘못 넣은 값을 알아차리게 한다.
+function preview() {
+  const h = formHolding(), q = quote(h.code, h.market), v = h.qty > 0 && h.avg > 0 && q && valueHolding(h, q.price, state.data.fx?.rate);
+  $('#preview').innerHTML = !v ? '' : `<p class="sub">${basisOf(q, h.market)}</p>
+    <div class="row"><span class="sub">평가 금액</span><b>${won(v.value)}</b></div><div class="row"><span class="sub">손익</span>${change(v.value - v.cost, v.cost)}</div>
+    ${h.market === 'US' && h.avg > q.price * 50 ? '<p class="note warn">평단가가 지금 가격보다 훨씬 커요. 원이 아니라 달러로 넣었는지 확인해 주세요.</p>' : ''}`;
+}
+
 function homeView(acc) {
+  if (state.edit) { realForm(); return; }
+  if (localStorage.getItem(VIEW_KEY) === 'real') { realView(); return; }
   const holdings = [...acc.holdings.values()].sort((a, b) => valueOf(b) - valueOf(a));
   const stock = holdings.reduce((sum, h) => sum + valueOf(h), 0);
   const total = acc.cash + stock;
-  const row = (k, v) => `<div class="row"><span class="sub">${k}</span><span>${v}</span></div>`;
-  main.innerHTML = `<section class="card"><p class="sub">총자산</p><p class="total">${won(total)}</p>
+  const row = summaryRow;
+  main.innerHTML = `${viewSwitch('mock')}<section class="card"><p class="sub">총자산</p><p class="total">${won(total)}</p>
     <p>${change(total - acc.start, acc.start)}</p>
     <div class="rows">${row('현금', won(acc.cash))}${row('주식', won(stock))}${row('팔아서 확정한 손익', signed(acc.realized))}${row('시작 금액', won(acc.start))}</div></section>
     <h2>보유 종목</h2>
@@ -119,7 +198,7 @@ function homeView(acc) {
         <div class="row"><span class="sub">${num(h.qty)}주 · 평균 ${money(h.localCost / h.qty, h.market)}</span><span>${change(value - h.cost, h.cost)}</span></div>
         <p class="sub">${q ? basisOf(q, h.market) : '종가가 없어 마지막 거래 가격으로 계산했어요.'}</p></section>`;
     }).join('') || '<p class="note">아직 가진 주식이 없어요. ‘사기’에서 첫 종목을 골라 보세요.</p>'}
-    ${holdings.some((h) => h.market === 'US') ? '<p class="sub">미국 주식 손익에는 환율 변동도 들어 있어요.</p>' : ''}`;
+    ${holdings.some((h) => h.market === 'US') ? '<p class="sub">미국 종목 손익에는 환율 변동도 들어 있어요.</p>' : ''}`;
 }
 
 function buyView() {
@@ -129,8 +208,8 @@ function buyView() {
     <label>종목<input type="text" id="search" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="종목 이름이나 코드로 검색"></label>
     <div id="found"></div><div id="order" class="stack"></div></div>`;
   const code = state.buyCode;
-  if (code && book(state.market)?.stocks.has(code)) {
-    $('#search').value = `${book(state.market).stocks.get(code)[0]} (${code})`;
+  if (code && book(state.market)?.has(code)) {
+    $('#search').value = `${book(state.market).get(code).name} (${code})`;
     orderForm('buy');
   } else if (!book(state.market)) {
     $('#order').innerHTML = `<p class="note warn">종가를 받지 못했어요. 인터넷 연결을 확인해 주세요.</p><button class="wide" data-act="reload">다시 시도</button>`;
@@ -152,7 +231,7 @@ function current(side) {
   const acc = account(load());
   if (side === 'buy') {
     const code = state.buyCode, q = state.shown;
-    return { acc, code, market: state.market, name: book(state.market).stocks.get(code)[0], q, most: q ? maxBuyable(acc.cash, q.price, q.fx) : 0 };
+    return { acc, code, market: state.market, name: book(state.market).get(code).name, q, most: q ? maxBuyable(acc.cash, q.price, q.fx) : 0 };
   }
   const h = acc.holdings.get(state.sellCode);
   return { acc, h, code: h.code, market: h.market, name: h.name, q: state.shown, most: h.qty };
@@ -198,9 +277,10 @@ function historyView(ledger) {
       <div class="row"><b>${esc(t.name)}</b><b>${won(t.amount)}</b></div>
       <div class="row"><span class="sub">${num(t.qty)}주 × ${money(t.price, t.market)}${t.market === 'US' ? ` × ${rate(t.fx)}` : ''}</span><span class="${t.side === 'buy' ? 'up' : 'down'}">${t.side === 'buy' ? '샀어요' : '팔았어요'}</span></div>
       <p class="sub">${dayLabel(t.day)} 종가 · ${when(t.at)} 기록</p></section>`).join('') || '<p class="note">아직 거래가 없어요.</p>'}
-    <h2>백업</h2><div class="stack"><p class="sub">장부는 이 폰에만 저장돼요. 폰을 바꾸거나 앱을 지우기 전에 백업해 두세요.</p>
+    <h2>백업</h2><div class="stack"><p class="sub">모의투자 장부와 실제 보유는 이 폰에만 저장돼요. 폰을 바꾸거나 앱을 지우기 전에 백업해 두세요.</p>
       <button class="wide" data-act="backup">백업 파일 저장</button>${restoreButton}</div>
-    <h2>새로 시작</h2><div class="stack"><label class="check"><input type="checkbox" id="sure">지금 장부를 지우고 시작 금액부터 다시 정할게요</label>
+    <h2>새로 시작</h2><div class="stack"><label class="check"><input type="checkbox" id="sure">모의투자 장부를 지우고 시작 금액부터 다시 정할게요</label>
+      <p class="sub">실제 보유는 지워지지 않아요.</p>
       <button class="wide" data-act="reset" id="reset" disabled>새로 시작</button></div>`;
 }
 
@@ -216,10 +296,11 @@ function render() {
 }
 
 function showFound() {
-  const list = search(state.market, $('#search').value);
+  const market = state.edit?.market ?? state.market;
+  const list = search(market, $('#search').value);
   $('#found').innerHTML = list.length
-    ? `<div class="found">${list.map((c) => `<button data-code="${esc(c)}"><span>${esc(book(state.market).stocks.get(c)[0])}</span><span class="sub">${esc(c)}</span></button>`).join('')}</div>`
-    : $('#search').value.trim() && book(state.market) ? '<p class="sub">찾는 종목이 없어요. ETF는 아직 지원하지 않아요.</p>' : '';
+    ? `<div class="found">${list.map((c) => `<button data-code="${esc(c)}"><span>${esc(book(market).get(c).name)}</span><span class="sub">${esc(c)}</span></button>`).join('')}</div>`
+    : $('#search').value.trim() && book(market) ? '<p class="sub">찾는 종목이 없어요.</p>' : '';
 }
 
 // ---- 동작
@@ -234,7 +315,7 @@ function submit(side) {
 
 async function backup() {
   const name = `stock-ledger-backup-${new Date().toLocaleDateString('sv-SE')}.json`;
-  const file = new File([JSON.stringify(load())], name, { type: 'application/json' });
+  const file = new File([JSON.stringify({ ...load(), real: loadReal() })], name, { type: 'application/json' });
   if (navigator.canShare?.({ files: [file] })) {
     try { await navigator.share({ files: [file] }); return; } catch (e) { if (e.name === 'AbortError') return; }
   }
@@ -249,10 +330,29 @@ const actions = {
   async reload() { await loadPrices(); render(); },
   backup,
   restore() { $('#file').click(); },
+  addReal() { state.edit = { market: 'KR', code: null }; render(); scrollTo({ top: 0 }); },
+  closeReal() { state.edit = null; render(); },
+  saveReal() {
+    const h = formHolding();
+    saveReal(putHolding(loadReal(), h));
+    state.edit = null;
+    navigator.storage?.persist?.();
+    render();
+    notice(`${h.name} ${qtyText(h.qty)}주를 저장했어요.`);
+  },
+  deleteReal() {
+    const { name } = formHolding();
+    saveReal(loadReal().filter((h) => h.code !== state.edit.code));
+    state.edit = null;
+    render();
+    notice(`${name} 기록을 지웠어요.`);
+  },
   cancel() { state.restoring = null; notice(''); },
   replace() {
-    save(state.restoring);
-    Object.assign(state, { tab: 'home', buyCode: null, sellCode: null, restoring: null });
+    const { real, ...ledger } = state.restoring;
+    save(ledger);
+    if (real) saveReal(real);
+    Object.assign(state, { edit: null, tab: 'home', buyCode: null, sellCode: null, restoring: null });
     render();
     notice('백업한 장부를 불러왔어요.');
   },
@@ -263,7 +363,16 @@ document.addEventListener('click', async (e) => {
   const b = e.target.closest('button');
   if (!b) return;
   try {
-    if (b.dataset.tab) { state.tab = b.dataset.tab; notice(''); render(); scrollTo({ top: 0 }); }
+    if (b.dataset.tab) { state.tab = b.dataset.tab; state.edit = null; notice(''); render(); scrollTo({ top: 0 }); }
+    else if (b.dataset.view) { localStorage.setItem(VIEW_KEY, b.dataset.view); render(); }
+    else if (b.dataset.edit) {
+      const h = loadReal().find((x) => x.code === b.dataset.edit);
+      state.edit = { market: h.market, code: h.code };
+      render();
+      scrollTo({ top: 0 });
+    }
+    else if (state.edit && b.dataset.market) { state.edit.market = b.dataset.market; render(); }
+    else if (state.edit && b.dataset.code) { state.edit.code = b.dataset.code; render(); scrollTo({ top: 0 }); $('#rqty').focus(); }
     else if (b.dataset.market) { state.market = b.dataset.market; state.buyCode = null; render(); }
     else if (b.dataset.code) { state.buyCode = b.dataset.code; document.activeElement?.blur(); render(); }
     else if (b.dataset.hold) { state.sellCode = b.dataset.hold; render(); }
@@ -277,7 +386,8 @@ document.addEventListener('click', async (e) => {
 
 document.addEventListener('input', (e) => {
   const t = e.target;
-  if (t.id === 'search') { state.buyCode = null; $('#order').innerHTML = ''; showFound(); }
+  if (t.id === 'search') { if (!state.edit) { state.buyCode = null; $('#order').innerHTML = ''; } showFound(); }
+  if ('decimal' in t.dataset) { t.value = decimalText(t.value); preview(); }
   if (t.id === 'qty') { const n = digits(t.value); t.value = n ? num(n) : ''; updateSum($('#go').dataset.side); }
   if (t.id === 'start') { const n = Math.min(digits(t.value), 1e12); t.value = n ? num(n) : ''; }
   if (t.id === 'sure') $('#reset').disabled = !t.checked;
@@ -288,11 +398,12 @@ document.addEventListener('focusin', (e) => { if (e.target.id === 'search') e.ta
 document.addEventListener('change', async (e) => {
   if (e.target.id === 'file' && e.target.files[0]) {
     try {
-      const l = parseBackup(await e.target.files[0].text());
+      const text = await e.target.files[0].text(), l = parseBackup(text), { real } = JSON.parse(text);
+      if (real !== undefined) l.real = parseHoldings(real); // 예전 백업에는 실제 보유가 없다.
       state.restoring = l;
       if (!load()) { actions.replace(); return; }
       notice('');
-      $('#notice').innerHTML = `<div class="note stack"><p>지금 장부를 지우고 백업 내용(시작 금액 ${won(l.start)}, 거래 ${num(l.trades.length)}건)으로 바꿀까요?</p>
+      $('#notice').innerHTML = `<div class="note stack"><p>지금 장부를 지우고 백업 내용(시작 금액 ${won(l.start)}, 거래 ${num(l.trades.length)}건${l.real ? `, 실제 보유 ${num(l.real.length)}종목` : ''})으로 바꿀까요?</p>
         <div class="seg"><button data-act="cancel">취소</button><button data-act="replace">바꾸기</button></div></div>`;
       scrollTo({ top: 0 });
     } catch (err) {
@@ -306,10 +417,10 @@ document.addEventListener('change', async (e) => {
 document.addEventListener('visibilitychange', async () => {
   if (document.visibilityState !== 'visible' || !state.loaded) return;
   await loadPrices();
-  if (state.tab === 'home') render();
+  if (state.tab === 'home' && !state.edit) render();
 });
 
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 await loadPrices();
 render();
-if (load() && !state.data.kr && !state.data.us) notice('종가를 받지 못했어요. 인터넷 연결을 확인해 주세요.', true);
+if (load() && !state.books.KR && !state.books.US) notice('종가를 받지 못했어요. 인터넷 연결을 확인해 주세요.', true);
