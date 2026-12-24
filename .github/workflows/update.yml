@@ -1,0 +1,47 @@
+name: 종가 받기와 배포
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule: # UTC 기준. 한국 시간 = UTC + 9시간
+    - cron: '17 5 * * *'   # 14:17 전날 국내 종가 확정
+    - cron: '47 10 * * *'  # 19:47 오늘 국내 종가
+    - cron: '17 13 * * *'  # 22:17 오늘 국내 종가 (늦게 올라온 날)
+    - cron: '17 22 * * *'  # 07:17 미국 종가
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+          cache: pip
+      - run: pip install --quiet -r requirements.txt
+      - run: python update.py
+      - name: 새 종가 저장
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add site/data
+          git diff --cached --quiet || (git commit -m "종가 업데이트" && git push)
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v5

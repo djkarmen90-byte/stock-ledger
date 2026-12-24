@@ -1,0 +1,174 @@
+"""국내·미국 종가와 환율을 가져옵니다.
+
+[국내]
+
+FinanceDataReader의 DataReader(네이버)는 종가에 장 마감 뒤 거래가 섞여 공식 종가와 다릅니다.
+그래서 종가는 FinanceDataReader 프로젝트가 올려 두는 거래소 자료에서 읽습니다.
+이 자료는 장중 값이거나 다른 날짜의 값일 때가 있어, DataReader의 거래일·시가·거래량으로 검증합니다.
+
+[미국]
+네이버 증권의 미국 종목 목록에서 정규장 종가를 한 번에 받습니다. 장이 열려 있을 때는 받지 않습니다.
+
+[환율]
+DataReader(야후)의 원/달러 환율 중 하루가 끝난 마지막 값을 씁니다.
+"""
+import io
+import math
+import re
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, time, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+import FinanceDataReader as fdr
+import pandas as pd
+import requests
+
+KST = ZoneInfo("Asia/Seoul")
+KRX_URL = (
+    "https://raw.githubusercontent.com/FinanceData/fdr_krx_data_cache"
+    "/refs/heads/master/data/listing/krx/{}.csv"
+)
+CHECK_CODES = ["005930", "000660"]  # 매일 거래가 많은 삼성전자, SK하이닉스
+MARKET_CLOSED = time(15, 40)
+US_LIST_URL = "https://api.stock.naver.com/stock/exchange/{}/marketValue"
+US_EXCHANGES = ["NASDAQ", "NYSE", "AMEX"]
+LOOKBACK_DAYS = 12
+
+
+class PriceError(Exception):
+    """확정된 종가를 구하지 못했을 때."""
+
+
+class MarketOpen(PriceError):
+    """장이 열려 있어 새 종가가 아직 없을 때. 고장이 아니다."""
+
+
+def read_market(code, start):
+    return fdr.DataReader(code, start)
+
+
+def read_krx(day):
+    """하루치 전 종목 자료. 파일이 없거나 아직 값이 비어 있으면 None."""
+    r = requests.get(KRX_URL.format(day), timeout=20)
+    if r.status_code == 404:
+        return None
+    r.raise_for_status()
+    df = pd.read_csv(io.BytesIO(r.content), dtype={"Code": str}).set_index("Code")
+    for col in ["Open", "Close", "Changes", "Volume"]:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    if df.reindex(CHECK_CODES)["Close"].isna().any():
+        return None
+    return df
+
+
+def _matches(krx, market, day, col):
+    ts = pd.Timestamp(day)
+    return all(
+        ts in market[c].index and krx.at[c, col] == market[c].at[ts, col]
+        for c in CHECK_CODES
+    )
+
+
+def _book(names, close):
+    df = pd.DataFrame({"name": names, "close": close}).dropna()
+    df = df[df["close"] > 0]
+    df["close"] = df["close"].astype(int)
+    return df
+
+
+def official_close(now=None):
+    """(기준일, 종목별 종가 표)를 돌려줍니다. 검증을 통과한 가장 최근 거래일을 씁니다."""
+    now = now or datetime.now(KST)
+    start = (now - timedelta(days=40)).strftime("%Y-%m-%d")
+    today = now.strftime("%Y-%m-%d")
+    try:
+        with ThreadPoolExecutor(6) as pool:
+            market = dict(zip(CHECK_CODES, pool.map(lambda c: read_market(c, start), CHECK_CODES)))
+            days = [d.strftime("%Y-%m-%d") for d in market[CHECK_CODES[0]].index]
+            days = [d for d in days if d <= today][-LOOKBACK_DAYS:]
+            files = dict(zip(days, pool.map(read_krx, days)))
+    except Exception as e:
+        raise PriceError("시세 서버에 연결하지 못했어요. 인터넷 연결을 확인해 주세요.") from e
+
+    for i in range(len(days) - 1, -1, -1):
+        day, krx = days[i], files[days[i]]
+        closed = day < today or now.time() >= MARKET_CLOSED
+        # 1) 거래량이 그날 최종 거래량과 같으면 마감 뒤 자료다.
+        if closed and krx is not None and _matches(krx, market, day, "Volume"):
+            return day, _book(krx["Name"], krx["Close"])
+        # 2) 아니면 다음 거래일 자료의 '종가 - 전일 대비'로 구한다.
+        if i + 1 < len(days):
+            nxt = files[days[i + 1]]
+            if nxt is not None and _matches(nxt, market, days[i + 1], "Open"):
+                close = nxt["Close"] - nxt["Changes"]
+                if krx is not None:  # 다음 날 새로 상장한 종목은 뺀다.
+                    close = close[close.index.isin(krx.index)]
+                return day, _book(nxt["Name"], close).reindex(nxt.index).dropna().astype({"close": int})
+    raise PriceError("확정된 종가를 찾지 못했어요. 잠시 뒤 다시 시도해 주세요.")
+
+
+def _last_close(symbol, last_day):
+    """last_day까지의 마지막 (날짜, 종가)."""
+    start = (last_day - timedelta(days=20)).strftime("%Y-%m-%d")
+    try:
+        close = fdr.DataReader(symbol, start)["Close"].dropna()
+    except Exception as e:
+        raise PriceError("시세 서버에 연결하지 못했어요. 인터넷 연결을 확인해 주세요.") from e
+    close = close[(close.index <= pd.Timestamp(last_day)) & (close > 0)]
+    if close.empty:
+        raise PriceError("최근 종가를 찾지 못했어요.")
+    return close.index[-1].strftime("%Y-%m-%d"), round(float(close.iloc[-1]), 4)
+
+
+def usd_krw(now=None):
+    """하루가 끝나 더는 바뀌지 않는 마지막 (날짜, 1달러의 원화 가격)."""
+    now = now or datetime.now(timezone.utc)
+    return _last_close("USD/KRW", now.date() - timedelta(days=1))
+
+
+def us_prices():
+    """(기준일, 미국 종목별 달러 종가 표). 시가총액이 큰 순서입니다."""
+    session = requests.Session()  # 연결을 재사용해야 100쪽 넘는 목록을 빨리 받는다.
+
+    def page(job):
+        r = session.get(
+            US_LIST_URL.format(job[0]), params={"page": job[1], "pageSize": 60},
+            headers={"User-Agent": "Mozilla/5.0"}, timeout=20,
+        )
+        r.raise_for_status()
+        return r.json()
+
+    try:
+        with ThreadPoolExecutor(6) as pool:
+            pages = list(pool.map(page, [(e, 1) for e in US_EXCHANGES]))
+            rest = [
+                (e, n) for e, first in zip(US_EXCHANGES, pages)
+                for n in range(2, math.ceil(first["totalCount"] / 60) + 1)
+            ]
+            pages += pool.map(page, rest)
+    except Exception as e:
+        raise PriceError("미국 종목 목록을 받지 못했어요.") from e
+    return us_book([s for p in pages for s in p["stocks"]])
+
+
+def us_book(stocks):
+    def number(text):
+        try:
+            return float(text.replace(",", ""))
+        except (AttributeError, ValueError):  # 값이 없으면 None이나 '-'로 온다.
+            return 0.0
+
+    # 보통주(AAPL, BRK B)만 쓴다.
+    stocks = [s for s in stocks if re.fullmatch(r"[A-Z]+( [A-Z])?", s["symbolCode"]) and s["localTradedAt"]]
+    if not stocks:
+        raise PriceError("미국 종목 목록이 비어 있어요.")
+    if any(s["marketStatus"] == "OPEN" for s in stocks):
+        raise MarketOpen("미국 장이 열려 있어 종가가 아직 없어요.")
+    day = max(s["localTradedAt"][:10] for s in stocks)
+    # 거래가 뜸한 종목은 마지막 종가를 쓰되, 열흘 넘게 거래가 없으면 뺀다.
+    oldest = (datetime.strptime(day, "%Y-%m-%d") - timedelta(days=10)).strftime("%Y-%m-%d")
+    rows = {}
+    for s in sorted(stocks, key=lambda s: -number(s["marketValue"])):
+        if number(s["closePrice"]) > 0 and s["localTradedAt"][:10] >= oldest:
+            rows.setdefault(s["symbolCode"].replace(" ", "-"), (s["stockName"], number(s["closePrice"])))
+    return day, pd.DataFrame.from_dict(rows, orient="index", columns=["name", "close"])
