@@ -9,7 +9,8 @@
     --main: #a9c7f0; --on-main: #10213a; --up: #ff7b75; --down: #79b0ff; --warn: #3a2f12; --warn-ink: #ffdf94;
   }
 }
-* { box-sizing: border-box; }
+/* 버튼을 빨리 누르거나 두 손가락이 닿아도 화면이 확대되지 않게 스크롤만 허용한다. */
+* { box-sizing: border-box; touch-action: pan-x pan-y; }
 body, button, input { font-family: 'Pretendard Variable', Pretendard, sans-serif; }
 body {
   margin: 0 auto; max-width: 560px; background: var(--bg); color: var(--ink); line-height: 1.5;
