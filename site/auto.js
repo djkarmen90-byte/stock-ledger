@@ -5,8 +5,8 @@
 import { LedgerError, account, available, cancelOrder, fillOrders, maxBuyable, open, orders, placeOrder, toWon } from './ledger.js';
 
 export const HIGH_DAYS = 20, SHORT = 5, LONG = 20;
-const SHARDS = 64; // series.py와 같은 값
-export const shardOf = (code) => [...code].reduce((sum, c) => sum + c.charCodeAt(0), 0) % SHARDS;
+// 종목별 종가 파일의 번호. series.py의 shard_of와 같아야 한다.
+export const shardOf = (code) => [...code].reduce((n, c) => (n * 31 + c.charCodeAt(0)) % 256, 0);
 
 export const RULES = {
   hold: { name: '사서 그대로 두기', about: '처음에 한 번 사고 계속 가지고 있어요. 다른 전략과 비교하는 기준으로 좋아요.', fields: [] },
@@ -173,23 +173,31 @@ export function runAuto(ledger, series, fxByDay, rates) {
   return { ledger, results };
 }
 
-const LEAST_DAYS = 5;
-// 규칙을 지난 종가로 돌려 봅니다. 실제 자동매매와 같은 계산을 쓰고, 앞의 20일은 평균과 최고가를 내는 데만 씁니다.
-// { from, to, days, ledger, total, worst }: 첫날과 마지막 날, 돌려 본 거래일 수, 끝난 장부, 마지막 총자산, 가장 높을 때보다 가장 많이 줄었던 비율(0 이하)
-export function backtest(rule, start, series, fxByDay, rates) {
-  const traded = series.days.map((d, i) => [...d, series.closes[i]]).filter(([, , close]) => close);
-  const ran = traded.slice(LONG);
-  if (ran.length < LEAST_DAYS) throw new LedgerError('이 종목은 지난 종가가 너무 적어서 돌려볼 수 없어요.');
-  const begun = startAuto(open(start), rule, series, fxByDay, rates, new Date(traded[LONG - 1][1]));
+export const LEAST_DAYS = 5;
+// 규칙을 지난 종가로 돌려 봅니다. 실제 자동매매와 같은 계산을 쓰고, 첫 판단은 from 바로 앞 거래일 종가로 합니다.
+// 평균과 최고가를 내려면 그 앞에 20일이 있어야 해서, from이 너무 이르면 돌릴 수 있는 첫날부터 돌립니다.
+// 액면분할처럼 가격이 크게 바뀐 날이 있으면 그날 뒤만 씁니다(cut).
+// { from, to, days, cut, ledger, total, worst }: 첫날과 마지막 날, 돌려 본 거래일 수, 끝난 장부, 마지막 총자산, 가장 높을 때보다 가장 많이 줄었던 비율(0 이하)
+export function backtest(rule, start, whole, fxByDay, rates, { from = '', to = '9999' } = {}) {
+  if (from > to) throw new LedgerError('끝나는 날이 시작하는 날보다 빨라요.');
+  const all = whole.days.map(([day, closedAt], i) => ({ day, closedAt, close: whole.closes[i] })).filter((d) => d.close && d.day <= to);
+  const traded = all.slice(all.length - steady(rule, all.map((d) => d.close)).length);
+  const first = traded.findIndex((d, i) => i >= LONG && d.day >= from), ran = first < 0 ? [] : traded.slice(first);
+  const cut = traded.length < all.length && traded.length > 0 && from <= (traded[LONG]?.day ?? '9999');
+  if (ran.length < LEAST_DAYS) {
+    throw new LedgerError(cut ? '이 종목은 이 기간에 액면분할처럼 가격이 크게 바뀐 날이 있어서 돌려볼 수 없어요. 기간을 바꿔 보세요.'
+      : `돌려볼 수 있는 날이 ${LEAST_DAYS}거래일보다 적어요. 기간을 늘리거나 다른 종목을 골라 주세요.`);
+  }
+  const series = { days: traded.map((d) => [d.day, d.closedAt]), closes: traded.map((d) => d.close) };
+  const begun = startAuto(open(start), rule, series, fxByDay, rates, new Date(traded[first - 1].closedAt));
   const { ledger } = runAuto(begun, series, fxByDay, rates), r = ledger.auto.rule;
-  if (!ledger.auto.on) throw new LedgerError('이 종목은 중간에 액면분할처럼 가격이 크게 바뀐 날이 있어서 돌려볼 수 없어요.');
-  if (ledger.auto.last !== ran.at(-1)[0]) throw new LedgerError('지난 환율이 모자라서 돌려볼 수 없어요.');
+  if (ledger.auto.last !== ran.at(-1).day) throw new LedgerError('지난 환율이 모자라서 돌려볼 수 없어요.');
   let peak = start, worst = 0, total = start;
-  for (const [day, , close] of ran) {
+  for (const { day, close } of ran) {
     const acc = account({ start, trades: ledger.trades.filter((t) => t.day <= day) });
     total = acc.cash + toWon(acc.holdings.get(r.code)?.qty ?? 0, close, fxBefore(r, fxByDay, day));
     peak = Math.max(peak, total);
     worst = Math.min(worst, total / peak - 1);
   }
-  return { from: ran[0][0], to: ran.at(-1)[0], days: ran.length, ledger, total, worst };
+  return { from: ran[0].day, to: ran.at(-1).day, days: ran.length, cut, ledger, total, worst };
 }

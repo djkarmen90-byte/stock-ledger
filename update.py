@@ -13,7 +13,7 @@ import prices
 
 DATA = Path(__file__).parent / "site" / "data"
 TOO_OLD = timedelta(days=12)  # 명절 연휴보다 길게 멈추면 고장으로 본다.
-KEEP_DAYS = 120  # 날짜별 종가를 보관할 거래일 수 (약 반년)
+KEEP_DAYS = 272  # 날짜별 종가를 보관할 거래일 수 (1년 + 20일 평균을 내는 데 쓰는 앞의 20일)
 
 # 이름: (받는 함수, 이보다 적으면 자료가 덜 온 것으로 보는 종목 수)
 BOOKS = {
@@ -58,7 +58,7 @@ def update_book(name, fetch, least):
 def update_fx():
     path = DATA / "history" / "fx.json"
     rates = {**prices.usd_krw(), **read(path, {})}
-    rates = dict(sorted(rates.items())[-KEEP_DAYS:])
+    rates = dict(sorted(rates.items())[-(KEEP_DAYS + 40):])  # 환율은 휴장일에도 있어서 넉넉히 둔다.
     write(path, rates)
     day = max(rates)
     write(DATA / "fx.json", {"day": day, "rate": rates[day]})

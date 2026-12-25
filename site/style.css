@@ -45,7 +45,7 @@ small { display: block; font-size: .8125rem; font-weight: 500; line-height: 1.35
 button.primary, .seg [aria-pressed=true] { box-shadow: 0 0 14px rgba(0, 255, 102, .35); }
 .stack { display: grid; gap: 14px; }
 label { display: grid; gap: 6px; font-size: .875rem; font-weight: 600; }
-input[type=text] {
+input[type=text], input[type=date] {
   width: 100%; font-size: 1.0625rem; color: var(--ink); background: var(--field);
   border: 1px solid var(--line); border-radius: 3px; padding: 13px 14px; min-height: 50px;
 }
@@ -109,3 +109,8 @@ h1, #basis { width: fit-content; background: #000; }
 .check input { accent-color: var(--main); }
 .test { margin: 0; }
 details { margin: 12px 0; } summary { min-height: 40px; display: flex; align-items: center; font-weight: 600; cursor: pointer; color: var(--main); }
+.months { grid-template-columns: repeat(4, 1fr); }
+.months button { padding: 8px 4px; font-size: .9375rem; }
+.dates > label { min-width: 0; }
+input[type=date] { min-width: 0; padding: 13px 10px; font-size: 1rem; -webkit-appearance: none; appearance: none; }
+input[type=date]::-webkit-date-and-time-value { text-align: left; }

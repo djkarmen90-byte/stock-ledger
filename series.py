@@ -2,18 +2,21 @@
 
 배포할 때마다 새로 만들고 저장소에는 올리지 않습니다.
 series/<이름>/<번호>.json = {"days": [[날짜, 마감 시각], …], "closes": {종목 코드: [날짜 순서대로의 종가, 없으면 null]}}
-번호는 종목 코드의 글자 값을 더해 SHARDS로 나눈 나머지입니다. site/auto.js의 shardOf와 같아야 합니다.
+번호는 종목 코드로 정합니다. shard_of는 site/auto.js의 shardOf와 같아야 합니다.
 """
 import shutil
 
 from update import DATA, read, write
 
-SHARDS = 64
+SHARDS = 256
 SERIES = DATA / "series"
 
 
 def shard_of(code):
-    return sum(map(ord, code)) % SHARDS
+    number = 0
+    for c in code:
+        number = (number * 31 + ord(c)) % SHARDS
+    return number
 
 
 def main():

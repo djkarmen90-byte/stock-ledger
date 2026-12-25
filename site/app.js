@@ -3,7 +3,7 @@ import {
 } from './ledger.js';
 import { DEFAULT_RATES, checkRates } from './rates.js';
 import { parseHoldings, putHolding, valueHolding } from './real.js';
-import { RULES, backtest, checkRule, describe, runAuto, shardOf, startAuto, stopAuto } from './auto.js';
+import { LONG, RULES, backtest, checkRule, describe, runAuto, shardOf, startAuto, stopAuto } from './auto.js';
 import { MAX_ACCOUNTS, parseAccounts } from './accounts.js';
 
 const KEY = 'stock-ledger'; // 첫 계좌의 장부. 다른 계좌는 뒤에 ':번호'를 붙인다.
@@ -14,7 +14,7 @@ const VIEW_KEY = 'stock-ledger-view';
 const VERSION = '__VERSION__'; // 배포할 때 version.json과 같은 값으로 바뀐다.
 const $ = (s) => document.querySelector(s);
 const main = $('#main');
-const state = { tab: 'home', market: 'KR', buyCode: null, sellCode: null, edit: null, draft: null, data: {}, books: {}, loaded: false };
+const state = { tab: 'home', market: 'KR', buyCode: null, sellCode: null, edit: null, draft: null, period: null, data: {}, books: {}, loaded: false };
 
 // ---- 저장
 const keyOf = (id) => (id === '1' ? KEY : `${KEY}:${id}`);
@@ -107,6 +107,7 @@ async function loadPrices() {
   await Promise.all(['kr', 'kr_etf', 'us', 'fx'].map(async (name) => {
     state.data[name] = await getJson(name) ?? state.data[name]; // 못 받으면 이미 받은 종가를 계속 쓴다.
   }));
+  state.days = await getJson('history/index') ?? state.days;
   state.books = { KR: toBook('kr', 'kr_etf'), US: toBook('us') };
   state.loaded = true;
 }
@@ -318,7 +319,8 @@ const autoCard = ({ rule, on, note, last }) => `<h2>자동매매</h2><section cl
     <p>${esc(rule.name)} · ${esc(describe(rule))}</p>
     ${note ? `<p class="sub">${esc(note)}</p>` : ''}
     <p class="sub">${last ? `${dayLabel(last)} 종가까지 계산했어요.` : on ? '다음 종가가 나오면 시작해요.' : '아직 계산한 날이 없어요.'}</p>
-    <button class="wide" data-act="testRule">지난 종가로 돌려보기</button><button class="wide" data-act="toggleAuto">${on ? '자동매매 멈추기' : '자동매매 다시 켜기'}</button></section><div id="test"></div>`;
+    <button class="wide" data-act="toggleAuto">${on ? '자동매매 멈추기' : '자동매매 다시 켜기'}</button></section>
+  <h2>지난 종가로 돌려보기</h2><div class="stack">${testForm(rule.source)}</div>`;
 
 // ---- 계좌 추가
 const newDraft = () => ({ type: 'ma', name: '', start: num(load().start), market: 'KR', code: null, every: 'month', monthday: '1', weekday: 1, amount: '300,000', up: '10', down: '5', drop: '5', again: false });
@@ -350,7 +352,7 @@ function accountForm() {
     ${has('again') ? `<label class="check"><input type="checkbox" data-again${d.again ? ' checked' : ''}>판 뒤에 다시 사기</label>` : ''}
     <label>계좌 이름 (비우면 자동으로 정해요)<input type="text" data-draft="name" maxlength="20" autocomplete="off" value="${esc(d.name)}"></label>
     <div id="rule"></div>
-    ${manual ? '' : '<button class="wide" data-act="testRule">지난 종가로 돌려보기</button><div id="test"></div>'}
+    ${manual ? '' : `<h2>지난 종가로 돌려보기</h2>${testForm(book(d.market)?.get(d.code)?.source ?? (d.market === 'US' ? 'us' : 'kr'))}`}
     <button class="primary" data-act="createAccount">계좌 만들기</button><button class="wide" data-act="closeDraft">취소</button></div>`;
   showRule();
 }
@@ -365,16 +367,48 @@ function showRule() {
   $('#rule').innerHTML = text && `<p class="note${warn ? ' warn' : ''}">${text}${warn ? '' : `<br><span class="sub">${state.draft.type === 'dca' ? '정한 날의 종가로 사요.' : '그날 종가를 보고 정하고, 다음 거래일 종가로 체결돼요.'} 앱을 안 열어도 다음에 열 때 밀린 날까지 계산해요.</span>`}</p>`;
 }
 
+// 돌려볼 기간. 고르지 않으면 할 수 있는 가장 긴 기간이다.
+const testRange = (source) => {
+  const days = (state.days?.[source] ?? []).map(([day]) => day);
+  return days.length > LONG ? { min: days[LONG], max: days.at(-1) } : null;
+};
+const testPeriod = (source) => {
+  const range = testRange(source), { from, to } = state.period ?? {};
+  const inside = (day) => (day < range.min ? range.min : day > range.max ? range.max : day);
+  return range && { from: inside(from || range.min), to: inside(to || range.max) };
+};
+const monthsBefore = (day, months) => {
+  const d = new Date(`${day}T00:00:00Z`), date = d.getUTCDate();
+  d.setUTCMonth(d.getUTCMonth() - months);
+  if (d.getUTCDate() !== date) d.setUTCDate(0); // 31일이 없는 달은 말일로
+  return d.toISOString().slice(0, 10);
+};
+
+function testForm(source) {
+  const range = testRange(source), p = testPeriod(source);
+  if (!range) return '<p class="sub">지난 종가를 받지 못했어요. 인터넷 연결을 확인해 주세요.</p>';
+  const date = (key, label) => `<label>${label}<input type="date" data-period="${key}" min="${range.min}" max="${range.max}" value="${p[key]}"></label>`;
+  return `<div class="seg months">${[[1, '1개월'], [3, '3개월'], [6, '6개월'], [0, '전체']].map(([n, text]) => `<button data-months="${n}">${text}</button>`).join('')}</div>
+    <div class="seg dates">${date('from', '시작하는 날')}${date('to', '끝나는 날')}</div>
+    <button class="wide" data-act="testRule" data-source="${source}">돌려보기</button><div id="test"></div>`;
+}
+const showPeriod = () => {
+  const p = testPeriod($('[data-act=testRule]').dataset.source);
+  for (const key of ['from', 'to']) $(`[data-period=${key}]`).value = p[key];
+  $('#test').innerHTML = '';
+};
+const longDay = (day) => `${day.slice(0, 4)}년 ${dayLabel(day)}`;
+
 // 지난 종가로 돌려 본 결과. 같은 돈으로 처음에 사서 그대로 둔 것과 비교한다.
 function testCard(t, hold, rule) {
   const pct = (v) => `<b class="${v > 0 ? 'up' : v < 0 ? 'down' : ''}">${v > 0 ? '+' : ''}${(v * 100).toFixed(2)}%</b>`;
   const { ledger, total } = t, start = ledger.start, acc = account(ledger), sells = ledger.trades.filter((x) => x.side === 'sell').length;
-  return `<section class="card test"><b>지난 종가로 돌려본 결과</b><p class="sub">${dayLabel(t.from)}부터 ${dayLabel(t.to)}까지 ${t.days}거래일</p>
+  return `<section class="card test"><b>지난 종가로 돌려본 결과</b><p class="sub">${longDay(t.from)}부터<br>${longDay(t.to)}까지 ${num(t.days)}거래일${t.cut ? '<br>그 전에 액면분할처럼 가격이 크게 바뀐 날이 있어서, 그 뒤부터 돌렸어요.' : ''}</p>
     <div class="rows"><div class="row"><span>${RULES[rule.type].name}</span>${pct(total / start - 1)}</div>
       ${hold ? `<div class="row"><span>${RULES.hold.name}</span>${pct(hold.total / start - 1)}</div>` : ''}</div>
     <div class="rows">${summaryRow('시작 금액', wonBox(start))}${summaryRow('마지막 총자산', wonBox(total))}${summaryRow('그중 현금', wonBox(acc.cash))}${summaryRow('사고판 횟수', `사기 ${num(ledger.trades.length - sells)}번 · 팔기 ${num(sells)}번`)}${summaryRow('낸 수수료와 세금', wonBox(acc.paid))}${summaryRow('가장 많이 줄었을 때', `${(t.worst * 100).toFixed(2)}%`)}</div>
-    ${ledger.trades.length ? `<details><summary>거래 ${num(ledger.trades.length)}건 보기</summary>${ledger.trades.map((x) => `<div class="row"><span class="sub">${dayLabel(x.day)} ${money(x.price, x.market)}</span><span class="${x.side === 'buy' ? 'up' : 'down'}">${num(x.qty)}주 ${x.side === 'buy' ? '사기' : '팔기'}</span></div>`).join('')}</details>` : '<p class="sub">이 기간에는 규칙에 맞는 날이 없어서 한 번도 사지 않았어요.</p>'}
-    <p class="sub">짧은 기간의 결과예요. 앞으로도 이렇게 된다는 뜻은 아니에요.</p></section>`;
+    ${ledger.trades.length ? `<details><summary>거래 ${num(ledger.trades.length)}건 보기</summary>${ledger.trades.map((x) => `<div class="row"><span class="sub">${x.day.replaceAll('-', '.')} ${money(x.price, x.market)}</span><span class="${x.side === 'buy' ? 'up' : 'down'}">${num(x.qty)}주 ${x.side === 'buy' ? '사기' : '팔기'}</span></div>`).join('')}</details>` : '<p class="sub">이 기간에는 규칙에 맞는 날이 없어서 한 번도 사지 않았어요.</p>'}
+    <p class="sub">지난 일이에요. 앞으로도 이렇게 된다는 뜻은 아니에요.</p></section>`;
 }
 
 async function autoData(rule) {
@@ -618,11 +652,12 @@ const actions = {
   closeDraft() { state.draft = null; render(); scrollTo({ top: 0 }); },
   otherStock() { state.draft.code = null; render(); $('#search').focus(); },
   async testRule() {
+    const period = testPeriod($('[data-act=testRule]').dataset.source);
     const box = $('#test'), auto = state.draft ? null : load().auto, rule = auto ? auto.rule : checkRule(draftRule());
-    const start = auto ? load().start : open(digits(state.draft.start)).start, asked = JSON.stringify(state.draft);
+    const start = auto ? load().start : open(digits(state.draft.start)).start, asked = JSON.stringify([state.draft, state.period]);
     const data = await autoData(rule);
-    if (!box.isConnected || JSON.stringify(state.draft) !== asked) return; // 받는 사이에 화면이나 값이 바뀌었다.
-    const run = (r) => backtest(r, start, ...data, loadRates());
+    if (!box.isConnected || JSON.stringify([state.draft, state.period]) !== asked) return; // 받는 사이에 화면이나 값이 바뀌었다.
+    const run = (r) => backtest(r, start, ...data, loadRates(), period);
     box.innerHTML = testCard(run(rule), rule.type !== 'hold' && run({ ...rule, type: 'hold' }), rule);
     box.scrollIntoView({ block: 'center', behavior: 'smooth' });
   },
@@ -676,6 +711,11 @@ document.addEventListener('click', async (e) => {
     else if (b.dataset.account) { saveAccounts({ ...accounts(), current: b.dataset.account }); Object.assign(state, { buyCode: null, sellCode: null }); render(); }
     else if (b.dataset.rule) { state.draft.type = b.dataset.rule; render(); }
     else if (b.dataset.every) { state.draft.every = b.dataset.every; render(); }
+    else if (b.dataset.months) {
+      const { max } = testRange($('[data-act=testRule]').dataset.source), months = Number(b.dataset.months);
+      state.period = months ? { from: monthsBefore(max, months), to: '' } : null;
+      showPeriod();
+    }
     else if (b.dataset.weekday) { state.draft.weekday = Number(b.dataset.weekday); render(); }
     else if (state.draft && b.dataset.market) { state.draft.market = b.dataset.market; render(); }
     else if (state.draft && b.dataset.code) { state.draft.code = b.dataset.code; document.activeElement?.blur(); render(); }
@@ -706,7 +746,11 @@ document.addEventListener('input', (e) => {
   if (t.id === 'sure') $('#reset').disabled = !t.checked;
 });
 
-document.addEventListener('change', (e) => { if ('again' in e.target.dataset) { state.draft.again = e.target.checked; showRule(); } });
+document.addEventListener('change', (e) => {
+  const t = e.target;
+  if ('again' in t.dataset) { state.draft.again = t.checked; showRule(); }
+  if (t.dataset.period) { state.period = { ...testPeriod($('[data-act=testRule]').dataset.source), [t.dataset.period]: t.value }; showPeriod(); }
+});
 document.addEventListener('focusin', (e) => { if (e.target.id === 'search') e.target.select(); });
 
 document.addEventListener('change', async (e) => {

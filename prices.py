@@ -22,6 +22,7 @@ import re
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time, timedelta, timezone
+from time import sleep
 from zoneinfo import ZoneInfo
 
 import FinanceDataReader as fdr
@@ -76,6 +77,30 @@ def read_krx(day):
     return df
 
 
+def read_official(day, tries=3):
+    """거래소 사이트에서 직접 받은 하루치 전 종목 자료. 받지 못하면 None."""
+    for i in range(tries):
+        try:
+            r = requests.post(
+                "https://data.krx.co.kr/comm/bldAttendant/getJsonData.cmd", timeout=25,
+                data={"bld": "dbms/MDC/STAT/standard/MDCSTAT01501", "locale": "ko_KR", "mktId": "ALL",
+                      "trdDd": day.replace("-", ""), "share": "1", "money": "1", "csvxls_isNo": "false"},
+                headers={"User-Agent": "Mozilla/5.0",
+                         "Referer": "https://data.krx.co.kr/contents/MDC/MDI/mdiLoader/index.cmd?menuId=MDC0201020101"},
+            )
+            r.raise_for_status()
+            df = pd.DataFrame(r.json()["OutBlock_1"]).set_index("ISU_SRT_CD")
+            df = df[["ISU_ABBRV", "TDD_CLSPRC", "ACC_TRDVOL", "MKTCAP"]].set_axis(["Name", "Close", "Volume", "Marcap"], axis=1)
+            for col in ["Close", "Volume", "Marcap"]:
+                df[col] = pd.to_numeric(df[col].str.replace(",", ""), errors="coerce")
+            df = df.sort_values("Marcap", ascending=False)  # 앱의 검색이 이 순서를 쓴다.
+            return None if df.reindex(CHECK_CODES)["Close"].isna().any() else df
+        except (requests.RequestException, ValueError, KeyError, AttributeError):  # 가끔 응답하지 않는다.
+            if i < tries - 1:
+                sleep(3)
+    return None
+
+
 def _matches(krx, market, day, col):
     ts = pd.Timestamp(day)
     return all(
@@ -113,7 +138,14 @@ def kr_stocks(now=None):
         if closed and krx is not None and _matches(krx, market, day, "Volume"):
             found.append((KR_CLOSE.format(day), _book(krx["Name"], krx["Close"])))
             continue
-        # 2) 아니면 다음 거래일 자료의 '종가 - 전일 대비'로 구한다.
+        # 2) 아니면 거래소 사이트에서 그날 자료를 직접 받는다.
+        official = read_official(day) if closed else None
+        # 지난 날의 값은 확정된 것이고, 오늘 값은 아직 바뀔 수 있어 거래량으로 확인한다.
+        if official is not None and (day < today or _matches(official, market, day, "Volume")):
+            found.append((KR_CLOSE.format(day), _book(official["Name"], official["Close"])))
+            continue
+        # 3) 그것도 안 되면 다음 거래일 자료의 '종가 - 전일 대비'로 구한다.
+        #    권리락이나 액면병합이 있던 종목은 기준가가 바뀌어 틀릴 수 있어서 마지막 방법으로만 쓴다.
         if i + 1 < len(days):
             nxt = files[days[i + 1]]
             if nxt is not None and _matches(nxt, market, days[i + 1], "Open"):
