@@ -3,7 +3,7 @@ import {
 } from './ledger.js';
 import { DEFAULT_RATES, checkRates } from './rates.js';
 import { parseHoldings, putHolding, valueHolding } from './real.js';
-import { RULES, checkRule, describe, runAuto, shardOf, startAuto, stopAuto } from './auto.js';
+import { RULES, backtest, checkRule, describe, runAuto, shardOf, startAuto, stopAuto } from './auto.js';
 import { MAX_ACCOUNTS, parseAccounts } from './accounts.js';
 
 const KEY = 'stock-ledger'; // 첫 계좌의 장부. 다른 계좌는 뒤에 ':번호'를 붙인다.
@@ -318,7 +318,7 @@ const autoCard = ({ rule, on, note, last }) => `<h2>자동매매</h2><section cl
     <p>${esc(rule.name)} · ${esc(describe(rule))}</p>
     ${note ? `<p class="sub">${esc(note)}</p>` : ''}
     <p class="sub">${last ? `${dayLabel(last)} 종가까지 계산했어요.` : on ? '다음 종가가 나오면 시작해요.' : '아직 계산한 날이 없어요.'}</p>
-    <button class="wide" data-act="toggleAuto">${on ? '자동매매 멈추기' : '자동매매 다시 켜기'}</button></section>`;
+    <button class="wide" data-act="testRule">지난 종가로 돌려보기</button><button class="wide" data-act="toggleAuto">${on ? '자동매매 멈추기' : '자동매매 다시 켜기'}</button></section><div id="test"></div>`;
 
 // ---- 계좌 추가
 const newDraft = () => ({ type: 'ma', name: '', start: num(load().start), market: 'KR', code: null, every: 'month', monthday: '1', weekday: 1, amount: '300,000', up: '10', down: '5', drop: '5', again: false });
@@ -350,17 +350,31 @@ function accountForm() {
     ${has('again') ? `<label class="check"><input type="checkbox" data-again${d.again ? ' checked' : ''}>판 뒤에 다시 사기</label>` : ''}
     <label>계좌 이름 (비우면 자동으로 정해요)<input type="text" data-draft="name" maxlength="20" autocomplete="off" value="${esc(d.name)}"></label>
     <div id="rule"></div>
+    ${manual ? '' : '<button class="wide" data-act="testRule">지난 종가로 돌려보기</button><div id="test"></div>'}
     <button class="primary" data-act="createAccount">계좌 만들기</button><button class="wide" data-act="closeDraft">취소</button></div>`;
   showRule();
 }
 
 // 만들기 전에 어떻게 움직일지 문장으로 보여 준다.
 function showRule() {
+  if ($('#test')) $('#test').innerHTML = ''; // 값을 바꾸면 앞서 돌려 본 결과는 맞지 않는다.
   let text = '', warn = false;
   if (state.draft.type !== 'manual' && state.draft.code) {
     try { text = `${esc(draftRule().name)} · ${esc(describe(checkRule(draftRule())))}`; } catch (e) { if (!(e instanceof LedgerError)) throw e; text = esc(e.message); warn = true; }
   }
   $('#rule').innerHTML = text && `<p class="note${warn ? ' warn' : ''}">${text}${warn ? '' : `<br><span class="sub">${state.draft.type === 'dca' ? '정한 날의 종가로 사요.' : '그날 종가를 보고 정하고, 다음 거래일 종가로 체결돼요.'} 앱을 안 열어도 다음에 열 때 밀린 날까지 계산해요.</span>`}</p>`;
+}
+
+// 지난 종가로 돌려 본 결과. 같은 돈으로 처음에 사서 그대로 둔 것과 비교한다.
+function testCard(t, hold, rule) {
+  const pct = (v) => `<b class="${v > 0 ? 'up' : v < 0 ? 'down' : ''}">${v > 0 ? '+' : ''}${(v * 100).toFixed(2)}%</b>`;
+  const { ledger, total } = t, start = ledger.start, acc = account(ledger), sells = ledger.trades.filter((x) => x.side === 'sell').length;
+  return `<section class="card test"><b>지난 종가로 돌려본 결과</b><p class="sub">${dayLabel(t.from)}부터 ${dayLabel(t.to)}까지 ${t.days}거래일</p>
+    <div class="rows"><div class="row"><span>${RULES[rule.type].name}</span>${pct(total / start - 1)}</div>
+      ${hold ? `<div class="row"><span>${RULES.hold.name}</span>${pct(hold.total / start - 1)}</div>` : ''}</div>
+    <div class="rows">${summaryRow('시작 금액', wonBox(start))}${summaryRow('마지막 총자산', wonBox(total))}${summaryRow('그중 현금', wonBox(acc.cash))}${summaryRow('사고판 횟수', `사기 ${num(ledger.trades.length - sells)}번 · 팔기 ${num(sells)}번`)}${summaryRow('낸 수수료와 세금', wonBox(acc.paid))}${summaryRow('가장 많이 줄었을 때', `${(t.worst * 100).toFixed(2)}%`)}</div>
+    ${ledger.trades.length ? `<details><summary>거래 ${num(ledger.trades.length)}건 보기</summary>${ledger.trades.map((x) => `<div class="row"><span class="sub">${dayLabel(x.day)} ${money(x.price, x.market)}</span><span class="${x.side === 'buy' ? 'up' : 'down'}">${num(x.qty)}주 ${x.side === 'buy' ? '사기' : '팔기'}</span></div>`).join('')}</details>` : '<p class="sub">이 기간에는 규칙에 맞는 날이 없어서 한 번도 사지 않았어요.</p>'}
+    <p class="sub">짧은 기간의 결과예요. 앞으로도 이렇게 된다는 뜻은 아니에요.</p></section>`;
 }
 
 async function autoData(rule) {
@@ -603,6 +617,15 @@ const actions = {
   addAccount() { state.draft = newDraft(); notice(''); render(); scrollTo({ top: 0 }); },
   closeDraft() { state.draft = null; render(); scrollTo({ top: 0 }); },
   otherStock() { state.draft.code = null; render(); $('#search').focus(); },
+  async testRule() {
+    const box = $('#test'), auto = state.draft ? null : load().auto, rule = auto ? auto.rule : checkRule(draftRule());
+    const start = auto ? load().start : open(digits(state.draft.start)).start, asked = JSON.stringify(state.draft);
+    const data = await autoData(rule);
+    if (!box.isConnected || JSON.stringify(state.draft) !== asked) return; // 받는 사이에 화면이나 값이 바뀌었다.
+    const run = (r) => backtest(r, start, ...data, loadRates());
+    box.innerHTML = testCard(run(rule), rule.type !== 'hold' && run({ ...rule, type: 'hold' }), rule);
+    box.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  },
   async createAccount() {
     const d = state.draft;
     if (d.busy) return;

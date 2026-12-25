@@ -107,3 +107,5 @@ h1, #basis { width: fit-content; background: #000; }
 .where { margin-bottom: 12px; width: fit-content; }
 #notice p { white-space: pre-line; }
 .check input { accent-color: var(--main); }
+.test { margin: 0; }
+details { margin: 12px 0; } summary { min-height: 40px; display: flex; align-items: center; font-weight: 600; cursor: pointer; color: var(--main); }
