@@ -2,7 +2,7 @@
 // 국내와 미국은 거래일과 마감 시각이 달라서, 두 시장의 장 마감을 시간 순서로 늘어놓고 하나씩 계산합니다.
 // 비율을 맞출 때는 많아진 종목을 먼저 팔고, 모두 체결되면 그 돈으로 모자란 종목을 삽니다(phase가 'buy'인 동안 기다림).
 import { LEAST_DAYS, LONG, fxBefore, jumped, stopAuto } from './auto.js';
-import { LedgerError, account, available, fillOrders, maxBuyable, open, orders, placeOrder, toWon } from './ledger.js';
+import { LedgerError, account, available, fillOrders, maxBuyable, open, orders, payDividends, placeOrder, toWon } from './ledger.js';
 
 export const MAX_ASSETS = 6;
 export const CYCLES = { month: '매달', quarter: '분기마다(3개월)', year: '1년마다' };
@@ -107,6 +107,7 @@ export function runMix(ledger, series, fxByDay, rates, watch) {
       ledger = withAuto(stopAuto(ledger, `${e.day}에 ‘${odd.name}’ 가격이 하루 만에 크게 바뀌어서 멈췄어요. 액면분할로 주식 수가 달라졌을 수 있으니 확인한 뒤 다시 켜 주세요.`), { phase: null });
       break;
     }
+    r.assets.forEach((a, k) => { ledger = payDividends(ledger, a.code, series[k].pays, e.day, (d) => fxBefore(a, fxByDay, d), rates); });
     const fills = orders(ledger).flatMap((o) => {
       const k = r.assets.findIndex((a) => a.code === o.code);
       return e.prices[k] && Date.parse(o.at) < e.t ? [{ id: o.id, day: e.day, price: e.prices[k], fx: fxs[k] }] : [];
@@ -130,7 +131,7 @@ export function backtestMix(rule, start, whole, fxByDay, rates, { from, to }) {
     const jump = rows.findLastIndex(([, close], i) => i > 0 && jumped(r.assets[k], rows[i - 1][1], close));
     if (jump > 0 && rows[jump][0][0] > cut) cut = rows[jump][0][0];
     const used = rows.slice(Math.max(0, jump));
-    return { days: used.map(([d]) => d), closes: used.map(([, close]) => close) };
+    return { days: used.map(([d]) => d), closes: used.map(([, close]) => close), pays: s.pays };
   });
   const least = series.map((s) => s.days[LONG]?.[0] ?? '9999').sort().at(-1), begin = from > least ? from : least;
   const events = timeline(series), first = events.findIndex((e) => e.day >= begin), ran = first < 1 ? [] : events.slice(first);

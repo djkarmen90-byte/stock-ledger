@@ -4,7 +4,7 @@
 // 자동매매 계좌는 장부에 auto = { rule, on, since, last, note }가 붙습니다. last는 마지막으로 계산한 거래일입니다.
 // 자산배분은 mix.js에서 계산하고 seen, period, phase가 더 붙습니다.
 import { backtestMix, checkMix, describeMix, runMix, startMix } from './mix.js';
-import { LedgerError, account, available, cancelOrder, fillOrders, maxBuyable, open, orders, placeOrder, toWon } from './ledger.js';
+import { LedgerError, account, available, cancelOrder, fillOrders, maxBuyable, open, orders, payDividends, placeOrder, toWon } from './ledger.js';
 
 export const HIGH_DAYS = 20, SHORT = 5, LONG = 20;
 // 종목별 종가 파일의 번호. series.py의 shard_of와 같아야 한다.
@@ -141,7 +141,7 @@ export const jumped = (r, before, now) => {
 export const steady = (r, closes) => closes.slice(Math.max(0, closes.findLastIndex((c, i) => i > 0 && jumped(r, closes[i - 1], c))));
 
 // 자동매매를 켭니다. 날짜가 정해진 정기 매수가 아니면 지금까지의 종가로 바로 첫 판단을 합니다.
-// series: { days: [[날짜, 마감 시각], …], closes: [종가 또는 null, …] }. 자산배분은 종목 순서대로 담은 배열
+// series: { days: [[날짜, 마감 시각], …], closes: [종가 또는 null, …], pays: [[배당락일, 1주당 금액], …] }. 자산배분은 종목 순서대로 담은 배열
 export function startAuto(ledger, rule, series, fxByDay, rates, now = new Date()) {
   const r = checkRule(rule);
   if (r.type === 'mix') return startMix(ledger, r, series, fxByDay, rates, now);
@@ -173,6 +173,7 @@ export function runAuto(ledger, series, fxByDay, rates) {
       ledger = stopAuto(ledger, `${day}에 가격이 하루 만에 크게 바뀌어서 멈췄어요. 액면분할로 주식 수가 달라졌을 수 있으니 확인한 뒤 다시 켜 주세요.`);
       break;
     }
+    ledger = payDividends(ledger, r.code, series.pays, day, (d) => fxBefore(r, fxByDay, d), rates);
     if (r.type === 'dca') {
       const after = last ?? new Date(Date.parse(localDay(r, since)) - 86400000).toISOString().slice(0, 10);
       const opened = new Date(Math.max(Date.parse(since), Date.parse(closedAt) - 6.5 * 3600000));
@@ -207,13 +208,13 @@ export function backtest(rule, start, whole, fxByDay, rates, { from = '', to = '
     throw new LedgerError(cut ? '이 종목은 이 기간에 액면분할처럼 가격이 크게 바뀐 날이 있어서 돌려볼 수 없어요. 기간을 바꿔 보세요.'
       : `돌려볼 수 있는 날이 ${LEAST_DAYS}거래일보다 적어요. 기간을 늘리거나 다른 종목을 골라 주세요.`);
   }
-  const series = { days: traded.map((d) => [d.day, d.closedAt]), closes: traded.map((d) => d.close) };
+  const series = { days: traded.map((d) => [d.day, d.closedAt]), closes: traded.map((d) => d.close), pays: whole.pays };
   const begun = startAuto(open(start), rule, series, fxByDay, rates, new Date(traded[first - 1].closedAt));
   const { ledger } = runAuto(begun, series, fxByDay, rates), r = ledger.auto.rule;
   if (ledger.auto.last !== ran.at(-1).day) throw new LedgerError('지난 환율이 모자라서 돌려볼 수 없어요.');
   let peak = start, worst = 0, total = start;
   for (const { day, close } of ran) {
-    const acc = account({ start, trades: ledger.trades.filter((t) => t.day <= day) });
+    const acc = account({ start, trades: ledger.trades.filter((t) => t.day <= day), dividends: ledger.dividends?.filter((d) => d.day <= day) });
     total = acc.cash + toWon(acc.holdings.get(r.code)?.qty ?? 0, close, fxBefore(r, fxByDay, day));
     peak = Math.max(peak, total);
     worst = Math.min(worst, total / peak - 1);

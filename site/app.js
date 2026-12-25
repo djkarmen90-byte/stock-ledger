@@ -1,9 +1,9 @@
 import {
-  LedgerError, account, available, cancelOrder, charges, daysAfter, fillOrders, maxBuyable, open, orders, parseBackup, placeOrder, removeOldTrade, sellResults, toWon,
+  LedgerError, account, available, cancelOrder, charges, daysAfter, fillOrders, maxBuyable, open, orders, parseBackup, payDividends, placeOrder, removeOldTrade, sellResults, toWon,
 } from './ledger.js';
 import { DEFAULT_RATES, checkRates } from './rates.js';
 import { parseHoldings, putHolding, valueHolding } from './real.js';
-import { LONG, RULES, assetsOf, backtest, checkRule, describe, runAuto, shardOf, startAuto, stopAuto } from './auto.js';
+import { LONG, RULES, assetsOf, backtest, checkRule, describe, fxBefore, runAuto, shardOf, startAuto, stopAuto } from './auto.js';
 import { CYCLES, MAX_ASSETS } from './mix.js';
 import { MAX_ACCOUNTS, parseAccounts } from './accounts.js';
 
@@ -32,7 +32,7 @@ const editing = () => state.edit || state.draft; // 입력 중인 화면은 새�
 const loadReal = () => JSON.parse(localStorage.getItem(REAL_KEY) ?? '[]');
 const saveReal = (list) => localStorage.setItem(REAL_KEY, JSON.stringify(list));
 
-const loadRates = () => JSON.parse(localStorage.getItem(RATES_KEY) ?? 'null') ?? DEFAULT_RATES;
+const loadRates = () => checkRates(JSON.parse(localStorage.getItem(RATES_KEY) ?? 'null') ?? DEFAULT_RATES);
 const saveRates = (r) => localStorage.setItem(RATES_KEY, JSON.stringify(r));
 
 // ---- 표시
@@ -129,10 +129,10 @@ function quote(code, market) {
   return stock && fx ? { day: stock.day, price: stock.price, fx } : null;
 }
 
-// 종목 하나의 지난 종가. { days, closes } 또는 null
+// 종목 하나의 지난 종가와 배당. { days, closes, pays } 또는 null
 async function getSeries({ source, code }) {
   const shard = await getJson(`series/${source}/${shardOf(code)}`);
-  return shard?.closes[code] ? { days: shard.days, closes: shard.closes[code] } : null;
+  return shard?.closes[code] ? { days: shard.days, closes: shard.closes[code], pays: shard.pays?.[code] } : null;
 }
 
 // 규칙에 쓰는 지난 종가. 하나라도 받지 못하면 null
@@ -142,12 +142,20 @@ async function ruleSeries(rule) {
 }
 const stocksOf = (rule) => assetsOf(rule)[0].name + (rule.assets ? ` 외 ${rule.assets.length - 1}종목` : '');
 
-// 모든 계좌에서 대기 중인 주문을 체결하고 자동매매를 계산한다. 자료를 다 받은 뒤 한 번에 읽고 저장해서, 받는 사이에 바뀐 것과 섞이지 않는다.
+// 배당을 확인할 종목. 결산 배당은 배당락일이 몇 달 지나 금액이 정해지기도 해서, 다 판 종목도 반년은 본다.
+const LATE = 183 * 86400000;
+const payers = (ledger) => {
+  const held = account(ledger).holdings, last = new Map(ledger.trades.map((t) => [t.code, t]));
+  return [...last.values()].filter((t) => held.has(t.code) || Date.now() - Date.parse(t.day) < LATE)
+    .map(({ code, market }) => ({ code, market, source: book(market)?.get(code)?.source })).filter((t) => t.source);
+};
+
+// 모든 계좌에서 대기 중인 주문을 체결하고, 배당을 넣고, 자동매매를 계산한다. 자료를 다 받은 뒤 한 번에 읽고 저장해서, 받는 사이에 바뀐 것과 섞이지 않는다.
 async function settle() {
   const { list } = accounts(), books = {}, fills = {}, series = {}, results = [];
   const ledgers = list.map((a) => [a.id, load(a.id)]);
   const waiting = ledgers.filter(([, l]) => !l.auto && orders(l).length), autos = ledgers.filter(([, l]) => l.auto?.on);
-  if (!waiting.length && !autos.length) return [];
+  if (!waiting.length && !ledgers.some(([, l]) => l.trades.length || l.auto?.on)) return [];
   const [index, rates] = await Promise.all([getJson('history/index'), getJson('history/fx')]);
   if (!index || !rates) return [];
   await Promise.all(autos.map(async ([id, l]) => { series[id] = await ruleSeries(l.auto.rule); }));
@@ -165,15 +173,27 @@ async function settle() {
       }
     }
   }
+  // 체결될 주문까지 포함해, 종목마다 한 번만 받는다. (켜진 자동매매는 규칙의 자료에 배당이 들어 있다)
+  const paying = new Map(ledgers.filter(([, l]) => !l.auto?.on)
+    .flatMap(([id, l]) => payers(fills[id]?.length ? fillOrders(l, fills[id], loadRates()).ledger : l)).map((t) => [t.code, t]));
+  await Promise.all([...paying.values()].map(async (t) => { t.series = await getSeries(t); }));
   for (const { id, name } of accounts().list) {
     const l = load(id);
     // 받는 사이에 취소한 주문이나 멈춘 자동매매는 여기서 걸러진다.
     const done = l.auto?.on && series[id] ? runAuto(l, series[id], rates, loadRates())
-      : !l.auto && fills[id]?.length ? fillOrders(l, fills[id], loadRates()) : null;
-    if (!done) continue;
+      : !l.auto && fills[id]?.length ? fillOrders(l, fills[id], loadRates()) : { ledger: l, results: [] };
+    if (!l.auto?.on) {
+      for (const t of payers(done.ledger)) {
+        const found = paying.get(t.code)?.series;
+        if (found) done.ledger = payDividends(done.ledger, t.code, found.pays, found.days.at(-1)[0], (day) => fxBefore(t, rates, day), loadRates());
+      }
+    }
+    if (done.ledger === l) continue;
     save(done.ledger, id);
     results.push(...done.results.map((r) => ({ ...r, account: name })));
-    if (l.auto && !done.ledger.auto.on) results.push({ account: name, stopped: true });
+    if (l.auto?.on && !done.ledger.auto.on) results.push({ account: name, stopped: true });
+    const paid = account(done.ledger).dividends - account(l).dividends;
+    if (paid > 0) results.push({ account: name, paid });
   }
   return results;
 }
@@ -182,14 +202,15 @@ const MAX_LINES = 4;
 function showResults(results) {
   if (!results.length) return;
   const many = accounts().list.length > 1;
-  const lines = results.slice(-MAX_LINES).map(({ order: o, qty, price, account: name, stopped }) => {
+  const lines = results.slice(-MAX_LINES).map(({ order: o, qty, price, account: name, stopped, paid }) => {
     const who = many ? `[${name}] ` : '';
+    if (paid) return `${who}배당금 ${won(paid)}이 들어왔어요. (세금을 뺀 금액)`;
     if (stopped) return `${who}자동매매를 멈췄어요. 계좌에서 이유를 확인해 주세요.`;
     if (!qty) return `${who}${o.name} 주문은 현금이 부족해서 취소됐어요.`;
     const less = qty < o.qty ? ` (현금이 모자라 ${num(o.qty)}주 중 ${num(qty)}주만)` : '';
     return `${who}${o.name} ${num(qty)}주를 ${money(price, o.market)}에 ${o.side === 'buy' ? '샀어요' : '팔았어요'}${less}.`;
   });
-  notice((results.length > MAX_LINES ? `거래 ${num(results.length)}건이 체결됐어요. 최근 것만 보여 드려요.\n` : '') + lines.join('\n'));
+  notice((results.length > MAX_LINES ? `새 소식이 ${num(results.length)}건 있어요. 최근 것만 보여 드려요.\n` : '') + lines.join('\n'));
 }
 
 // 지금 주문하면 체결될 장 마감일 (그 나라 날짜). 휴장일은 알 수 없어 화면에서 따로 안내한다.
@@ -272,7 +293,7 @@ function realView() {
     ${items.map(({ h, q, v }) => `<section class="card"><div class="row"><b>${esc(h.name)}</b><b>${v ? wonBox(v.value) : '환율 없음'}</b></div>
       <div class="row"><span class="sub">${qtyText(h.qty)}주 · 평단 ${avgText(h.avg, h.market)}</span><span>${v ? change(v.profit, v.cost) : ''}</span></div>
       <div class="row foot"><span class="sub">${q ? basisOf(q, h.market) : '종가가 없어 평단가로 계산했어요.'}</span><button class="small" data-edit="${esc(h.code)}" aria-label="${esc(h.name)} 수정">수정</button></div></section>`).join('')}
-    ${items.length ? '<p class="sub">손익은 살 때 낸 수수료와, 지금 모두 팔면 낼 수수료·세금을 뺀 값이에요. 비율은 설정에서 바꿀 수 있어요.</p>' : ''}
+    ${items.length ? '<p class="sub">손익은 살 때 낸 수수료와, 지금 모두 팔면 낼 수수료·세금을 뺀 값이에요. 받은 배당금은 들어 있지 않아요. 비율은 설정에서 바꿀 수 있어요.</p>' : ''}
     ${items.some(({ h }) => h.market === 'US' && !h.fx) ? '<p class="sub">산 환율을 넣지 않은 미국 종목은 지금 환율로 계산해서 환율 손익이 빠져 있어요.</p>' : ''}`;
 }
 
@@ -459,7 +480,8 @@ function testCard(t, hold, rule) {
       ${h ? `${summaryRow('마지막에 가진 수량', `${num(h.qty)}주`)}${summaryRow('평단가', avgText(avg, s.market))}
         <div class="row"><span class="sub">평단가보다 주가가</span>${pct(s.last / avg - 1)}</div>
         ${summaryRow('산 금액 → 지금 금액', `${won(h.cost)}<br>→ ${won(value)}`)}<div class="row"><span class="sub">가진 주식 손익</span>${change(value - h.cost, h.cost)}</div>`
-    : `<p class="sub">${ledger.trades.some((x) => x.code === s.code) ? '모두 팔아서 마지막 날에는 가진 주식이 없어요.' : '이 기간에는 한 번도 사지 않았어요.'}</p>`}</div>`;
+    : `<p class="sub">${ledger.trades.some((x) => x.code === s.code) ? '모두 팔아서 마지막 날에는 가진 주식이 없어요.' : '이 기간에는 한 번도 사지 않았어요.'}</p>`}
+      ${many ? summaryRow('받은 배당금', won(dividendsOf(ledger, s.code))) : ''}</div>`;
   };
   const results = sellResults(ledger);
   const trade = (x, k) => `<div class="trade"><div class="row"><span class="sub">${x.day.replaceAll('-', '.')}${many ? ` ${esc(x.name)}` : ''}</span><b class="${x.side === 'buy' ? 'up' : 'down'}">${num(x.qty)}주 ${x.side === 'buy' ? '사기' : '팔기'}</b></div>
@@ -467,11 +489,18 @@ function testCard(t, hold, rule) {
     : `<div class="row"><span>평단 ${avgText(results[k].avg, x.market)} → ${money(x.price, x.market)}</span><span class="${css(results[k].profit)}">${signed(results[k].profit)} (${percent(results[k].profit / results[k].cost)})</span></div>`}</div>`;
   return `<section class="card test"><b>지난 종가로 돌려본 결과</b><p class="sub">${longDay(t.from)}부터<br>${longDay(t.to)}까지 ${num(t.days)}거래일${t.cut ? '<br>그 전에 액면분할처럼 가격이 크게 바뀐 날이 있어서, 그 뒤부터 돌렸어요.' : ''}</p>
     <div class="rows versus">${side(RULES[rule.type].name, total)}${hold ? side(rule.assets ? '비율을 안 맞추고 두기' : RULES.hold.name, hold.total) : ''}</div>
-    <div class="rows">${summaryRow('시작 금액', wonBox(start))}${summaryRow('마지막 현금', wonBox(acc.cash))}${sells ? `<div class="row"><span class="sub">팔아서 확정한 손익</span><span class="${css(acc.realized)}">${withWords(signed(acc.realized), acc.realized)}</span></div>` : ''}${summaryRow('사고판 횟수', `사기 ${num(ledger.trades.length - sells)}번 · 팔기 ${num(sells)}번`)}${summaryRow('낸 수수료와 세금', wonBox(acc.paid))}${summaryRow('가장 많이 줄었을 때', `${(t.worst * 100).toFixed(2)}%`)}</div>
+    <div class="rows">${summaryRow('시작 금액', wonBox(start))}${summaryRow('마지막 현금', wonBox(acc.cash))}${sells ? `<div class="row"><span class="sub">팔아서 확정한 손익</span><span class="${css(acc.realized)}">${withWords(signed(acc.realized), acc.realized)}</span></div>` : ''}${summaryRow('사고판 횟수', `사기 ${num(ledger.trades.length - sells)}번 · 팔기 ${num(sells)}번`)}${paidRow(acc)}${summaryRow('낸 수수료와 세금', wonBox(acc.paid))}${summaryRow('가장 많이 줄었을 때', `${(t.worst * 100).toFixed(2)}%`)}</div>
     ${t.stocks.map(stock).join('')}
     ${ledger.trades.length ? `<details><summary>거래 ${num(ledger.trades.length)}건 보기</summary>${ledger.trades.map(trade).join('')}</details>` : ''}
-    <p class="sub">손익은 수수료와 세금을 뺀 값이에요.${t.stocks.some((s) => s.market === 'US') ? ' 미국 종목은 환율 변동도 들어 있어요.' : ''} 지난 일이에요. 앞으로도 이렇게 된다는 뜻은 아니에요.</p></section>`;
+    ${ledger.dividends ? `<details><summary>배당 ${num(ledger.dividends.length)}번 보기</summary>${ledger.dividends.map((d) => `<div class="trade"><div class="row"><span class="sub">${d.day.replaceAll('-', '.')}${many ? ` ${esc(d.name)}` : ''}</span><b class="up">${signed(d.amount - d.tax)}</b></div>
+      <div class="row"><span>1주 ${perText(d)} × ${num(d.qty)}주</span><span class="sub">세금 ${won(d.tax)}</span></div></div>`).join('')}</details>` : ''}
+    <p class="sub">손익은 수수료와 세금을 뺀 값이에요. 배당금은 배당락일에 현금으로 들어온 것으로 보고 총자산에 넣어요.${t.stocks.some((s) => s.market === 'US') ? ' 미국 종목은 환율 변동도 들어 있어요.' : ''} 지난 일이에요. 앞으로도 이렇게 된다는 뜻은 아니에요.</p></section>`;
 }
+
+// 배당: 세금을 뺀 합계, 종목별 합계, 1주당 금액
+const paidRow = (acc) => summaryRow('받은 배당금', wonBox(acc.dividends) + (acc.dividendTax ? `<small>세금 ${won(acc.dividendTax)} 뺌</small>` : ''));
+const dividendsOf = (ledger, code) => (ledger.dividends ?? []).reduce((n, d) => (d.code === code ? n + d.amount - d.tax : n), 0);
+const perText = (d) => (d.market === 'US' ? `$${d.per.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 6 })}` : avgText(d.per, 'KR'));
 
 async function autoData(rule) {
   const [series, fx] = await Promise.all([ruleSeries(rule), getJson('history/fx')]);
@@ -489,7 +518,7 @@ function homeView(acc) {
   const row = summaryRow;
   main.innerHTML = `${viewSwitch('mock')}${accountList()}<section class="card"><p class="sub">총자산</p><p class="total">${wonBox(total)}</p>
     <p>${change(total - acc.start, acc.start)}</p>
-    <div class="rows">${row('현금', wonBox(acc.cash))}${acc.cash > free ? row('주문에 묶인 현금(예상)', wonBox(acc.cash - free)) : ''}${row('주식', wonBox(stock))}${row('팔아서 확정한 손익', withWords(signed(acc.realized), acc.realized))}${acc.paid ? row('낸 수수료와 세금', wonBox(acc.paid)) : ''}${row('시작 금액', wonBox(acc.start))}</div></section>
+    <div class="rows">${row('현금', wonBox(acc.cash))}${acc.cash > free ? row('주문에 묶인 현금(예상)', wonBox(acc.cash - free)) : ''}${row('주식', wonBox(stock))}${row('팔아서 확정한 손익', withWords(signed(acc.realized), acc.realized))}${acc.dividends ? paidRow(acc) : ''}${acc.paid ? row('낸 수수료와 세금', wonBox(acc.paid)) : ''}${row('시작 금액', wonBox(acc.start))}</div></section>
     ${ledger.auto ? autoCard(ledger.auto) : ''}
     ${orders(ledger).length ? `<h2>대기 중인 주문</h2>${waitingCards(ledger)}` : ''}
     <h2>보유 종목</h2>
@@ -497,9 +526,10 @@ function homeView(acc) {
       const q = quote(h.code, h.market), value = valueOf(h);
       return `<section class="card"><div class="row"><b>${esc(h.name)}</b><b>${wonBox(value)}</b></div>
         <div class="row"><span class="sub">${num(h.qty)}주 · 평균 ${money(h.localCost / h.qty, h.market)}</span><span>${change(value - h.cost, h.cost)}</span></div>
+        ${dividendsOf(ledger, h.code) ? `<p class="sub">받은 배당금 ${won(dividendsOf(ledger, h.code))}</p>` : ''}
         <p class="sub">${q ? basisOf(q, h.market) : '종가가 없어 마지막 거래 가격으로 계산했어요.'}</p></section>`;
     }).join('') || `<p class="note">${ledger.auto ? '지금 가진 주식이 없어요. 규칙에 맞으면 자동으로 사요.' : '아직 가진 주식이 없어요. ‘사기’에서 첫 종목을 골라 보세요.'}</p>`}
-    ${holdings.some((h) => h.market === 'US') ? '<p class="sub">미국 종목 손익에는 환율 변동도 들어 있어요.</p>' : ''}${holdings.length ? '<p class="sub">손익에는 살 때 낸 수수료만 들어 있어요. 팔 때 낼 수수료와 세금은 팔 때 빠져요.</p>' : ''}`;
+    ${holdings.some((h) => h.market === 'US') ? '<p class="sub">미국 종목 손익에는 환율 변동도 들어 있어요.</p>' : ''}${holdings.length ? '<p class="sub">손익에는 살 때 낸 수수료만 들어 있어요. 팔 때 낼 수수료와 세금은 팔 때 빠져요. 받은 배당금은 현금에 들어 있어요.</p>' : ''}`;
 }
 
 function buyView() {
@@ -580,24 +610,29 @@ function settingsView() {
   const r = loadRates();
   const field = (id, label, v) => `<label>${label}<input type="text" id="${id}" data-decimal inputmode="decimal" autocomplete="off" value="${decimalText(v.toFixed(6).replace(/\.?0+$/, ''))}"></label>`;
   main.innerHTML = `<h2 class="first">수수료와 세금</h2><div class="stack">
-    <p class="sub">모의투자는 새로 체결되는 거래부터 적용되고, 이미 체결된 기록은 바뀌지 않아요. 실제 보유 손익에는 바로 적용돼요. 쓰는 증권사의 비율로 바꿔 보세요.</p>
-    <section class="card stack"><b>국내</b>${field('kfee', '매매 수수료 (%)', r.KR.fee)}${field('ktax', '팔 때 세금 (%)', r.KR.tax)}
+    <p class="sub">모의투자는 새로 체결되는 거래와 새로 받는 배당부터 적용되고, 이미 남은 기록은 바뀌지 않아요. 실제 보유 손익에는 바로 적용돼요. 쓰는 증권사의 비율로 바꿔 보세요.</p>
+    <section class="card stack"><b>국내</b>${field('kfee', '매매 수수료 (%)', r.KR.fee)}${field('ktax', '팔 때 세금 (%)', r.KR.tax)}${field('kdiv', '배당 세금 (%)', r.KR.dividend)}
       <p class="sub">국내 ETF를 팔 때는 세금을 빼지 않아요.</p></section>
-    <section class="card stack"><b>미국</b>${field('ufee', '매매 수수료 (%)', r.US.fee)}${field('utax', '팔 때 내는 비용 (%)', r.US.tax)}
-      <p class="sub">미국 SEC 수수료예요. 1년에 한 번 따로 신고하는 양도소득세와 환전 비용은 계산하지 않아요.</p></section>
+    <section class="card stack"><b>미국</b>${field('ufee', '매매 수수료 (%)', r.US.fee)}${field('utax', '팔 때 내는 비용 (%)', r.US.tax)}${field('udiv', '배당 세금 (%)', r.US.dividend)}
+      <p class="sub">팔 때 내는 비용은 미국 SEC 수수료예요. 1년에 한 번 따로 신고하는 양도소득세와 환전 비용은 계산하지 않아요.</p></section>
     <button class="primary" data-act="saveRates">저장</button><button class="wide" data-act="resetRates">기본값으로 되돌리기</button></div>`;
 }
 
 function historyView(ledger) {
   const when = (at) => new Date(at).toLocaleString('ko-KR', { month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
-  const many = accounts().list.length > 1;
+  const many = accounts().list.length > 1, waiting = [...ledger.dividends ?? []].sort((a, b) => a.day.localeCompare(b.day)).map((d) => [d, null]);
+  // 배당은 같은 날의 거래 앞에 끼워 넣는다.
+  const timeline = ledger.trades.flatMap((t, i) => [...waiting.splice(0, waiting.filter(([d]) => d.day <= t.day).length), [t, i]]).concat(waiting);
   main.innerHTML = `${orders(ledger).length ? `<h2 class="first">대기 중인 주문</h2>${waitingCards(ledger)}<h2>체결된 거래</h2>` : ''}
-    ${ledger.trades.map((t, i) => [t, i]).reverse().map(([t, i]) => `<section class="card">
+    ${timeline.reverse().map(([t, i]) => (i === null ? `<section class="card">
+      <div class="row"><b>${esc(t.name)}</b><b>${wonBox(t.amount - t.tax)}</b></div>
+      <div class="row"><span class="sub">1주 ${perText(t)} × ${num(t.qty)}주${t.market === 'US' ? ` × ${rate(t.fx)}` : ''}</span><span class="up">배당금</span></div>
+      <p class="sub">세금 ${won(t.tax)} 뺌 · ${dayLabel(t.day)} 배당락일</p></section>` : `<section class="card">
       <div class="row"><b>${esc(t.name)}</b><b>${wonBox(t.amount)}</b></div>
       <div class="row"><span class="sub">${num(t.qty)}주 × ${money(t.price, t.market)}${t.market === 'US' ? ` × ${rate(t.fx)}` : ''}</span><span class="${t.side === 'buy' ? 'up' : 'down'}">${t.side === 'buy' ? '샀어요' : '팔았어요'}</span></div>
       ${t.fee || t.tax ? `<p class="sub">수수료 ${won(t.fee ?? 0)}${t.tax ? ` · 세금 ${won(t.tax)}` : ''}</p>` : ''}
       ${t.ordered ? `<p class="sub">${dayLabel(t.day)} 종가 · ${when(t.at)} 주문</p>`
-        : `<div class="row foot"><span class="sub">${dayLabel(t.day)} 종가 · 바로 체결된 예전 거래</span><button class="small" data-remove="${i}" aria-label="${esc(t.name)} 거래 지우기">지우기</button></div>`}</section>`).join('') || '<p class="note">아직 거래가 없어요.</p>'}
+        : `<div class="row foot"><span class="sub">${dayLabel(t.day)} 종가 · 바로 체결된 예전 거래</span><button class="small" data-remove="${i}" aria-label="${esc(t.name)} 거래 지우기">지우기</button></div>`}</section>`)).join('') || '<p class="note">아직 거래가 없어요.</p>'}
     <h2>백업</h2><div class="stack"><p class="sub">모의투자 장부와 실제 보유는 이 폰에만 저장돼요. 폰을 바꾸거나 앱을 지우기 전에 백업해 두세요.</p>
       <button class="wide" data-act="backup">백업 파일 저장</button>${restoreButton}</div>
     <h2>${many ? '계좌 지우기' : '새로 시작'}</h2><div class="stack"><label class="check"><input type="checkbox" id="sure">${many ? `‘${esc(accountName())}’ 계좌와 거래 기록을 지울게요` : '모의투자 장부를 지우고 시작 금액부터 다시 정할게요'}</label>
@@ -665,10 +700,10 @@ const actions = {
   restore() { $('#file').click(); },
   saveRates() {
     const value = (id) => ($(id).value.trim() ? decimal($(id).value) : NaN);
-    saveRates(checkRates({ KR: { fee: value('#kfee'), tax: value('#ktax') }, US: { fee: value('#ufee'), tax: value('#utax') } }));
+    saveRates(checkRates({ KR: { fee: value('#kfee'), tax: value('#ktax'), dividend: value('#kdiv') }, US: { fee: value('#ufee'), tax: value('#utax'), dividend: value('#udiv') } }));
     document.activeElement?.blur();
     render();
-    notice('저장했어요. 모의투자는 새로 체결되는 거래부터 적용돼요.');
+    notice('저장했어요. 모의투자는 새 거래와 새 배당부터 적용돼요.');
   },
   resetRates() { localStorage.removeItem(RATES_KEY); render(); notice('기본값으로 되돌렸어요.'); },
   addReal() { state.edit = { market: 'KR', code: null }; render(); scrollTo({ top: 0 }); },

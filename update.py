@@ -2,6 +2,7 @@
 
 - kr.json, kr_etf.json, us.json, fx.json: 가장 최근 값 (화면 표시용)
 - history/<이름>/<날짜>.json: 날짜별 종가 (대기 중인 주문을 맞는 날의 종가로 체결하는 데 씀)
+- dividends/<이름>.json: 종목별 배당과 분배금 (dividends.py)
 - history/index.json: 저장된 날짜와 장 마감 시각, history/fx.json: 날짜별 환율
 """
 import json
@@ -9,6 +10,7 @@ import sys
 from datetime import date, timedelta
 from pathlib import Path
 
+import dividends
 import prices
 
 DATA = Path(__file__).parent / "site" / "data"
@@ -55,6 +57,17 @@ def update_book(name, fetch, least):
         write(DATA / f"{name}.json", {"day": closed_at[:10], "stocks": [[c, r["name"], r["close"]] for c, r in book.iterrows()]})
 
 
+def update_dividends(name):
+    """새 거래일이 저장됐을 때만 받는다. 종목마다 한 번씩 물어봐야 해서 몇 분 걸린다."""
+    days = [day for day, _ in read(DATA / "history" / "index.json", {}).get(name, [])]
+    path = DATA / "dividends" / f"{name}.json"
+    old = read(path, {"day": "", "pays": {}})
+    if not days or old["day"] >= days[-1]:
+        return
+    closes = {day: read(DATA / "history" / name / f"{day}.json") for day in [days[0], *days[-dividends.WINDOW:]]}
+    write(path, {"day": days[-1], "pays": dividends.collect(name, days[-1], closes, old["pays"])})
+
+
 def update_fx():
     path = DATA / "history" / "fx.json"
     rates = {**prices.usd_krw(), **read(path, {})}
@@ -80,6 +93,12 @@ def main():
             print(error.strip())
         if latest is None or date.today() - date.fromisoformat(latest["day"]) > TOO_OLD:
             broken.append(name)
+    for name in BOOKS:
+        try:
+            update_dividends(name)
+        except Exception as e:  # 다음 실행에서 다시 받는다.
+            print(f"::warning::{name} 배당: {e}")
+        print(f"{name} 배당: {read(DATA / 'dividends' / f'{name}.json', {'day': '없음'})['day']}")
     if broken:
         sys.exit(f"종가를 오래 받지 못했어요: {', '.join(broken)}")
 
