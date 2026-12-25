@@ -56,6 +56,13 @@ export function account(ledger) {
   return acc;
 }
 
+// 판 거래마다 { avg, cost, profit }: 판 주식의 평단가(그 나라 통화), 산 금액, 수수료와 세금을 뺀 손익. 산 거래는 null
+export const sellResults = (ledger) => ledger.trades.map((t, i) => {
+  if (t.side === 'buy') return null;
+  const h = account({ ...ledger, trades: ledger.trades.slice(0, i) }).holdings.get(t.code), cost = Math.round(h.cost * t.qty / h.qty);
+  return { avg: h.localCost / h.qty, cost, profit: t.amount - (t.fee ?? 0) - (t.tax ?? 0) - cost };
+});
+
 export const orders = (ledger) => ledger.orders ?? [];
 
 // 대기 중인 주문에 묶인 몫을 뺀, 지금 주문할 수 있는 현금과 수량.

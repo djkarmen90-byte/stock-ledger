@@ -114,3 +114,11 @@ details { margin: 12px 0; } summary { min-height: 40px; display: flex; align-ite
 .dates > label { min-width: 0; }
 input[type=date] { min-width: 0; padding: 13px 10px; font-size: 1rem; -webkit-appearance: none; appearance: none; }
 input[type=date]::-webkit-date-and-time-value { text-align: left; }
+.cycles { grid-template-columns: repeat(3, 1fr); }
+.mix { display: grid; gap: 8px; }
+.mix .card { padding: 10px 14px; flex-wrap: nowrap; }
+.weight { display: flex; align-items: center; gap: 6px; flex: none; }
+.weight input { width: 62px; text-align: right; min-height: 44px; padding: 8px 10px; }
+.trade { border-top: 1px solid var(--line); padding: 8px 0; font-size: .9375rem; }
+.test .rows > p { margin-top: 2px; }
+.versus { gap: 12px; }
