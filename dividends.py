@@ -1,7 +1,8 @@
 """배당과 분배금을 받아 site/data/dividends/<이름>.json에 저장합니다. 거래일마다 한 번, update.py가 부릅니다.
 
-파일 모양: {"day": 마지막으로 받은 거래일, "pays": {종목 코드: [[배당락일, 1주당 금액], …]}}
+파일 모양: {"from": 이날 뒤의 배당이 모두 있음, "day": 마지막으로 받은 거래일, "pays": {종목 코드: [[배당락일, 1주당 금액], …]}}
 배당락일 전날까지 산 사람이 받습니다. 금액은 세금을 떼기 전이고, 국내는 원, 미국은 달러입니다.
+종가와 달리 오래된 배당도 지우지 않습니다. 오래 가진 주식이 받은 배당을 계산하는 데 씁니다.
 
 - 야후: 모든 종목의 배당. 국내 주식의 결산 배당처럼 금액이 나중에 정해지는 것은 몇 달 뒤에 들어오기도 합니다.
 - 네이버: 야후에 빠진 국내 ETF 분배금이 많아서, 분배금만큼 낮춘 네이버의 지난 종가와 실제 종가를 비교해 채웁니다.
@@ -131,7 +132,7 @@ def collect(name, day, closes, old):
     first, names, failed = min(closes), symbols(name, day, list(closes[max(closes)])), []
 
     def one(code):
-        saved = [p for p in old.get(code, []) if p[0] > first]
+        saved = old.get(code, [])
         try:
             pays = []
             for symbol in names[code]:

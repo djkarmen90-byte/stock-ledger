@@ -2,7 +2,7 @@ import {
   LedgerError, account, available, cancelOrder, charges, daysAfter, fillOrders, maxBuyable, open, orders, parseBackup, payDividends, placeOrder, removeOldTrade, sellResults, toWon,
 } from './ledger.js';
 import { DEFAULT_RATES, checkRates } from './rates.js';
-import { parseHoldings, putHolding, valueHolding } from './real.js';
+import { parseHoldings, putHolding, realDividends, valueHolding } from './real.js';
 import { LONG, RULES, assetsOf, backtest, checkRule, describe, fxBefore, runAuto, shardOf, startAuto, stopAuto } from './auto.js';
 import { CYCLES, MAX_ASSETS } from './mix.js';
 import { MAX_ACCOUNTS, parseAccounts } from './accounts.js';
@@ -15,7 +15,7 @@ const VIEW_KEY = 'stock-ledger-view';
 const VERSION = '__VERSION__'; // 배포할 때 version.json과 같은 값으로 바뀐다.
 const $ = (s) => document.querySelector(s);
 const main = $('#main');
-const state = { tab: 'home', market: 'KR', buyCode: null, sellCode: null, edit: null, draft: null, period: null, data: {}, books: {}, loaded: false };
+const state = { tab: 'home', market: 'KR', buyCode: null, sellCode: null, edit: null, draft: null, period: null, data: {}, books: {}, pays: {}, loaded: false };
 
 // ---- 저장
 const keyOf = (id) => (id === '1' ? KEY : `${KEY}:${id}`);
@@ -110,6 +110,7 @@ async function loadPrices() {
   }));
   state.days = await getJson('history/index') ?? state.days;
   state.books = { KR: toBook('kr', 'kr_etf'), US: toBook('us') };
+  await loadPays(loadReal());
   state.loaded = true;
 }
 
@@ -132,7 +133,17 @@ function quote(code, market) {
 // 종목 하나의 지난 종가와 배당. { days, closes, pays } 또는 null
 async function getSeries({ source, code }) {
   const shard = await getJson(`series/${source}/${shardOf(code)}`);
-  return shard?.closes[code] ? { days: shard.days, closes: shard.closes[code], pays: shard.pays?.[code] } : null;
+  return shard?.closes[code] ? { days: shard.days, closes: shard.closes[code], pays: shard.pays?.[code], paysFrom: shard.paysFrom } : null;
+}
+
+// 산 날짜를 넣은 실제 보유 종목의 배당을 받아 state.pays에 둔다. 받지 못하면 전에 받은 것을 쓰고, 그것도 없으면 null
+async function loadPays(holdings) {
+  const need = holdings.filter((h) => h.bought);
+  if (need.some((h) => h.market === 'US')) state.fxDays = await getJson('history/fx') ?? state.fxDays;
+  await Promise.all(need.map(async ({ code, market }) => {
+    const source = book(market)?.get(code)?.source, s = source && await getSeries({ source, code });
+    state.pays[code] = s && (market === 'KR' || state.fxDays) ? { pays: s.pays, first: s.paysFrom, last: s.days.at(-1)[0] } : state.pays[code] ?? null;
+  }));
 }
 
 // 규칙에 쓰는 지난 종가. 하나라도 받지 못하면 null
@@ -275,25 +286,38 @@ const viewSwitch = (view) => `<div class="seg view">
   <button data-view="real" aria-pressed="${view === 'real'}">실제 보유</button></div>`;
 const summaryRow = (k, v) => `<div class="row"><span class="sub">${k}</span><span>${v}</span></div>`;
 
-const valueReal = (h, q) => valueHolding(h, q?.price, state.data.fx?.rate, loadRates(), book(h.market)?.get(h.code)?.source);
+// 실제 보유 종목의 평가. 손익에는 산 날짜 뒤에 받은 배당(세금 뺀 금액)도 넣는다.
+function valueReal(h, q) {
+  const v = valueHolding(h, q?.price, state.data.fx?.rate, loadRates(), book(h.market)?.get(h.code)?.source), p = state.pays[h.code];
+  if (!v) return null;
+  const list = p ? realDividends(h, p.pays, p.last, (day) => fxBefore(h, state.fxDays ?? {}, day), loadRates()) : [];
+  const dividends = list.reduce((n, d) => n + d.amount - d.tax, 0), dividendTax = list.reduce((n, d) => n + d.tax, 0);
+  return { ...v, list, dividends, dividendTax, profit: v.profit + dividends };
+}
 
 function realView() {
   const items = loadReal().map((h) => {
     const q = quote(h.code, h.market);
     return { h, q, v: valueReal(h, q) };
   }).sort((a, b) => (b.v?.value ?? 0) - (a.v?.value ?? 0));
-  const known = items.filter((i) => i.v);
+  const known = items.filter((i) => i.v), missing = items.map((i) => i.h).filter((h) => h.bought && state.pays[h.code] === undefined);
+  // 방금 넣거나 백업에서 불러온 종목의 배당은 받은 뒤에 다시 그린다.
+  if (missing.length) loadPays(missing).then(() => { if (state.tab === 'home' && !editing() && localStorage.getItem(VIEW_KEY) === 'real') render(); });
   const sum = (key) => known.reduce((s, i) => s + i.v[key], 0), value = sum('value'), cost = sum('cost');
   main.innerHTML = `${viewSwitch('real')}
     ${items.length ? `<section class="card"><p class="sub">평가 금액</p><p class="total">${wonBox(value)}</p><p>${change(sum('profit'), cost)}</p>
-      <div class="rows">${summaryRow('산 금액', wonBox(cost))}${summaryRow('수수료와 세금(예상)', wonBox(sum('paid')))}</div></section>`
+      <div class="rows">${summaryRow('산 금액', wonBox(cost))}${sum('dividends') ? paidRow({ dividends: sum('dividends'), dividendTax: sum('dividendTax') }) : ''}${summaryRow('수수료와 세금(예상)', wonBox(sum('paid')))}</div></section>`
     : '<p class="note">증권사에서 실제로 가진 주식의 수량과 평단가를 넣으면 수익률을 보여 드려요. 모의투자 현금과는 섞이지 않아요.</p>'}
     <button class="primary" data-act="addReal">보유 주식 추가</button>
     ${items.length ? '<h2>보유 종목</h2>' : ''}
     ${items.map(({ h, q, v }) => `<section class="card"><div class="row"><b>${esc(h.name)}</b><b>${v ? wonBox(v.value) : '환율 없음'}</b></div>
       <div class="row"><span class="sub">${qtyText(h.qty)}주 · 평단 ${avgText(h.avg, h.market)}</span><span>${v ? change(v.profit, v.cost) : ''}</span></div>
+      ${h.bought ? `<p class="sub">${longDay(h.bought)}에 샀어요.${state.pays[h.code] === null ? ' 배당 자료를 받지 못해 배당금이 빠져 있어요.' : v?.list.length ? '' : state.pays[h.code] ? ' 그 뒤로 나온 배당은 없어요.' : ''}</p>` : ''}
+      ${v?.list.length ? `<details><summary>받은 배당금 ${won(v.dividends)} (${num(v.list.length)}번)</summary>${payRows(v.list)}</details>` : ''}
       <div class="row foot"><span class="sub">${q ? basisOf(q, h.market) : '종가가 없어 평단가로 계산했어요.'}</span><button class="small" data-edit="${esc(h.code)}" aria-label="${esc(h.name)} 수정">수정</button></div></section>`).join('')}
-    ${items.length ? '<p class="sub">손익은 살 때 낸 수수료와, 지금 모두 팔면 낼 수수료·세금을 뺀 값이에요. 받은 배당금은 들어 있지 않아요. 비율은 설정에서 바꿀 수 있어요.</p>' : ''}
+    ${items.length ? `<p class="sub">손익은 살 때 낸 수수료와, 지금 모두 팔면 낼 수수료·세금을 뺀 값이에요.${items.some(({ h }) => h.bought) ? ' 산 날짜를 넣은 종목은 받은 배당금도 더했어요.' : ''} 비율은 설정에서 바꿀 수 있어요.</p>` : ''}
+    ${items.some(({ h }) => !h.bought) ? '<p class="sub">산 날짜가 없는 종목은 배당금이 빠져 있어요. ‘수정’에서 산 날짜를 넣으면 더해져요.</p>' : ''}
+    ${items.some(({ h }) => state.pays[h.code]?.first > h.bought) ? `<p class="sub">배당 자료는 ${longDay(items.map(({ h }) => state.pays[h.code]?.first).filter(Boolean).sort().at(-1))}부터 있어요. 그 전에 받은 배당금은 빠져 있어요.</p>` : ''}
     ${items.some(({ h }) => h.market === 'US' && !h.fx) ? '<p class="sub">산 환율을 넣지 않은 미국 종목은 지금 환율로 계산해서 환율 손익이 빠져 있어요.</p>' : ''}`;
 }
 
@@ -305,6 +329,8 @@ function realForm() {
       <label>수량 (주)<input type="text" id="rqty" data-decimal inputmode="decimal" autocomplete="off" placeholder="예: 10" value="${saved ? decimalText(saved.qty) : ''}"></label>
       <label>평단가 (${us ? '달러' : '원'})<input type="text" id="ravg" data-decimal inputmode="decimal" autocomplete="off" placeholder="${us ? '예: 210.5' : '예: 71,200'}" value="${saved ? decimalText(saved.avg) : ''}"></label>
       ${us ? `<label>산 환율 (원, 몰라도 돼요)<input type="text" id="rfx" data-decimal inputmode="decimal" autocomplete="off" placeholder="비우면 지금 환율로 계산" value="${saved?.fx ? decimalText(saved.fx) : ''}"></label>` : ''}
+      <label>산 날짜 (몰라도 돼요)<input type="date" id="rbought" max="${new Date().toLocaleDateString('sv-SE')}" value="${saved?.bought ?? ''}"></label>
+      <p class="sub">넣으면 그 뒤에 받은 배당금을 더해요. 여러 번 나눠 샀어도 지금 수량을 그날 모두 산 것으로 계산해요.</p>
       <div id="preview"></div>
       <button class="primary" data-act="saveReal">저장</button>
       ${saved ? '<button class="wide" data-act="deleteReal">이 종목 삭제</button>' : ''}`
@@ -318,14 +344,14 @@ function realForm() {
 const formHolding = () => ({
   code: state.edit.code, market: state.edit.market,
   name: book(state.edit.market)?.get(state.edit.code)?.name ?? loadReal().find((h) => h.code === state.edit.code)?.name,
-  qty: decimal($('#rqty').value), avg: decimal($('#ravg').value), fx: decimal($('#rfx')?.value ?? '') || null,
+  qty: decimal($('#rqty').value), avg: decimal($('#ravg').value), fx: decimal($('#rfx')?.value ?? '') || null, bought: $('#rbought').value || null,
 });
 
 // 저장하기 전에 손익을 미리 보여 줘서 잘못 넣은 값을 알아차리게 한다.
 function preview() {
   const h = formHolding(), q = quote(h.code, h.market), v = h.qty > 0 && h.avg > 0 && q && valueReal(h, q);
   $('#preview').innerHTML = !v ? '' : `<p class="sub">${basisOf(q, h.market)}</p>
-    <div class="row"><span class="sub">평가 금액</span><b>${wonBox(v.value)}</b></div><div class="row"><span class="sub">수수료와 세금(예상)</span><span>${won(v.paid)}</span></div><div class="row"><span class="sub">손익</span>${change(v.profit, v.cost)}</div>
+    <div class="row"><span class="sub">평가 금액</span><b>${wonBox(v.value)}</b></div><div class="row"><span class="sub">수수료와 세금(예상)</span><span>${won(v.paid)}</span></div>${v.dividends ? `<div class="row"><span class="sub">받은 배당금 ${num(v.list.length)}번</span><span>${won(v.dividends)}</span></div>` : ''}<div class="row"><span class="sub">손익</span>${change(v.profit, v.cost)}</div>
     ${h.market === 'US' && h.avg > q.price * 50 ? '<p class="note warn">평단가가 지금 가격보다 훨씬 커요. 원이 아니라 달러로 넣었는지 확인해 주세요.</p>' : ''}`;
 }
 
@@ -437,8 +463,10 @@ const testRange = (sources) => {
   return all.every((days) => days.length > LONG) ? { min: all.map((d) => d[LONG]).sort().at(-1), max: all.map((d) => d.at(-1)).sort()[0] } : null;
 };
 const testSources = () => $('[data-act=testRule]').dataset.source.split(',');
+// state.period: 버튼으로 고르면 { months }, 날짜를 직접 고치면 { from, to }, 고르기 전에는 null(전체)
+const pickedMonths = () => (state.period ? state.period.months : 0);
 const testPeriod = (source) => {
-  const range = testRange(source), { from, to } = state.period ?? {};
+  const range = testRange(source), { months, to } = state.period ?? {}, from = months && range ? monthsBefore(range.max, months) : state.period?.from;
   const inside = (day) => (day < range.min ? range.min : day > range.max ? range.max : day);
   return range && { from: inside(from || range.min), to: inside(to || range.max) };
 };
@@ -453,13 +481,14 @@ function testForm(source) {
   const range = testRange(source), p = testPeriod(source);
   if (!range) return '<p class="sub">지난 종가를 받지 못했어요. 인터넷 연결을 확인해 주세요.</p>';
   const date = (key, label) => `<label>${label}<input type="date" data-period="${key}" min="${range.min}" max="${range.max}" value="${p[key]}"></label>`;
-  return `<div class="seg months">${[[1, '1개월'], [3, '3개월'], [6, '6개월'], [0, '전체']].map(([n, text]) => `<button data-months="${n}">${text}</button>`).join('')}</div>
+  return `<div class="seg months">${[[1, '1개월'], [3, '3개월'], [6, '6개월'], [0, '전체']].map(([n, text]) => `<button data-months="${n}" aria-pressed="${n === pickedMonths()}">${text}</button>`).join('')}</div>
     <div class="seg dates">${date('from', '시작하는 날')}${date('to', '끝나는 날')}</div>
     <button class="wide" data-act="testRule" data-source="${source}">돌려보기</button><div id="test"></div>`;
 }
 const showPeriod = () => {
   const p = testPeriod(testSources());
   for (const key of ['from', 'to']) $(`[data-period=${key}]`).value = p[key];
+  document.querySelectorAll('[data-months]').forEach((b) => b.setAttribute('aria-pressed', Number(b.dataset.months) === pickedMonths()));
   $('#test').innerHTML = '';
 };
 const longDay = (day) => `${day.slice(0, 4)}년 ${dayLabel(day)}`;
@@ -492,8 +521,7 @@ function testCard(t, hold, rule) {
     <div class="rows">${summaryRow('시작 금액', wonBox(start))}${summaryRow('마지막 현금', wonBox(acc.cash))}${sells ? `<div class="row"><span class="sub">팔아서 확정한 손익</span><span class="${css(acc.realized)}">${withWords(signed(acc.realized), acc.realized)}</span></div>` : ''}${summaryRow('사고판 횟수', `사기 ${num(ledger.trades.length - sells)}번 · 팔기 ${num(sells)}번`)}${paidRow(acc)}${summaryRow('낸 수수료와 세금', wonBox(acc.paid))}${summaryRow('가장 많이 줄었을 때', `${(t.worst * 100).toFixed(2)}%`)}</div>
     ${t.stocks.map(stock).join('')}
     ${ledger.trades.length ? `<details><summary>거래 ${num(ledger.trades.length)}건 보기</summary>${ledger.trades.map(trade).join('')}</details>` : ''}
-    ${ledger.dividends ? `<details><summary>배당 ${num(ledger.dividends.length)}번 보기</summary>${ledger.dividends.map((d) => `<div class="trade"><div class="row"><span class="sub">${d.day.replaceAll('-', '.')}${many ? ` ${esc(d.name)}` : ''}</span><b class="up">${signed(d.amount - d.tax)}</b></div>
-      <div class="row"><span>1주 ${perText(d)} × ${num(d.qty)}주</span><span class="sub">세금 ${won(d.tax)}</span></div></div>`).join('')}</details>` : ''}
+    ${ledger.dividends ? `<details><summary>배당 ${num(ledger.dividends.length)}번 보기</summary>${payRows(ledger.dividends, many)}</details>` : ''}
     <p class="sub">손익은 수수료와 세금을 뺀 값이에요. 배당금은 배당락일에 현금으로 들어온 것으로 보고 총자산에 넣어요.${t.stocks.some((s) => s.market === 'US') ? ' 미국 종목은 환율 변동도 들어 있어요.' : ''} 지난 일이에요. 앞으로도 이렇게 된다는 뜻은 아니에요.</p></section>`;
 }
 
@@ -501,6 +529,9 @@ function testCard(t, hold, rule) {
 const paidRow = (acc) => summaryRow('받은 배당금', wonBox(acc.dividends) + (acc.dividendTax ? `<small>세금 ${won(acc.dividendTax)} 뺌</small>` : ''));
 const dividendsOf = (ledger, code) => (ledger.dividends ?? []).reduce((n, d) => (d.code === code ? n + d.amount - d.tax : n), 0);
 const perText = (d) => (d.market === 'US' ? `$${d.per.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 6 })}` : avgText(d.per, 'KR'));
+
+const payRows = (list, named) => list.map((d) => `<div class="trade"><div class="row"><span class="sub">${d.day.replaceAll('-', '.')}${named ? ` ${esc(d.name)}` : ''}</span><b class="up">${signed(d.amount - d.tax)}</b></div>
+      <div class="row"><span>1주 ${perText(d)} × ${qtyText(d.qty)}주</span><span class="sub">세금 ${won(d.tax)}</span></div></div>`).join('');
 
 async function autoData(rule) {
   const [series, fx] = await Promise.all([ruleSeries(rule), getJson('history/fx')]);
@@ -811,11 +842,7 @@ document.addEventListener('click', async (e) => {
     else if (b.dataset.drop) { state.draft.assets.splice(Number(b.dataset.drop), 1); splitEvenly(state.draft); render(); }
     else if (state.draft?.type === 'mix' && b.dataset.code) addAsset(b.dataset.code);
     else if (b.dataset.every) { state.draft.every = b.dataset.every; render(); }
-    else if (b.dataset.months) {
-      const { max } = testRange(testSources()), months = Number(b.dataset.months);
-      state.period = months ? { from: monthsBefore(max, months), to: '' } : null;
-      showPeriod();
-    }
+    else if (b.dataset.months) { state.period = { months: Number(b.dataset.months) }; showPeriod(); }
     else if (b.dataset.weekday) { state.draft.weekday = Number(b.dataset.weekday); render(); }
     else if (state.draft && b.dataset.market) { state.draft.market = b.dataset.market; render(); }
     else if (state.draft && b.dataset.code) { state.draft.code = b.dataset.code; document.activeElement?.blur(); render(); }
@@ -854,6 +881,7 @@ document.addEventListener('input', (e) => {
 document.addEventListener('change', (e) => {
   const t = e.target;
   if ('again' in t.dataset) { state.draft.again = t.checked; showRule(); }
+  if (t.id === 'rbought') { const code = state.edit.code; loadPays([formHolding()]).then(() => { if (state.edit?.code === code) preview(); }); }
   if (t.dataset.period) { state.period = { ...testPeriod(testSources()), [t.dataset.period]: t.value }; showPeriod(); }
 });
 document.addEventListener('focusin', (e) => { if (e.target.id === 'search') e.target.select(); });

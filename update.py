@@ -65,7 +65,7 @@ def update_dividends(name):
     if not days or old["day"] >= days[-1]:
         return
     closes = {day: read(DATA / "history" / name / f"{day}.json") for day in [days[0], *days[-dividends.WINDOW:]]}
-    write(path, {"day": days[-1], "pays": dividends.collect(name, days[-1], closes, old["pays"])})
+    write(path, {"from": old.get("from", days[0]), "day": days[-1], "pays": dividends.collect(name, days[-1], closes, old["pays"])})
 
 
 def update_fx():
