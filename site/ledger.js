@@ -118,9 +118,13 @@ export function removeOldTrade(ledger, i) {
 
 // 백업 파일을 읽습니다. 다른 파일이거나 내용이 맞지 않으면 LedgerError.
 export function parseBackup(text) {
-  const bad = new LedgerError('모의투자 장부 백업 파일이 아니에요.');
   let l;
-  try { l = JSON.parse(text); } catch { throw bad; }
+  try { l = JSON.parse(text); } catch { l = null; }
+  return parseLedger(l);
+}
+
+export function parseLedger(l) {
+  const bad = new LedgerError('모의투자 장부 백업 파일이 아니에요.');
   const str = (v) => typeof v === 'string' && v.length > 0 && v.length < 200;
   const cut = (v) => v === undefined || (Number.isSafeInteger(v) && v >= 0);
   const pos = (v) => typeof v === 'number' && Number.isFinite(v) && v > 0;

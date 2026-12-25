@@ -95,3 +95,15 @@ h1, #basis { width: fit-content; background: #000; }
 #basis { color: var(--ink); text-shadow: none; }
 /* 당겨서 새로고침 */
 #pull { height: 0; overflow: hidden; display: flex; align-items: center; justify-content: center; color: var(--main); font-size: .875rem; font-weight: 600; }
+/* 계좌 목록과 계좌 추가 */
+.accounts { display: grid; gap: 8px; margin-bottom: 14px; }
+.found small { white-space: normal; }
+.accounts .found button { align-items: center; }
+.accounts .found button > b { flex: none; }
+.accounts .found [aria-pressed=true] { background: rgba(0, 255, 102, .16); color: var(--ink); box-shadow: inset 4px 0 0 var(--main); }
+.rules [aria-pressed=true] small { color: inherit; }
+.days { grid-template-columns: repeat(5, 1fr); }
+.on { color: var(--main); }
+.where { margin-bottom: 12px; width: fit-content; }
+#notice p { white-space: pre-line; }
+.check input { accent-color: var(--main); }

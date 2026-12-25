@@ -1,0 +1,31 @@
+"""날짜별 종가를 종목별로 다시 묶어 site/data/series에 씁니다. 자동매매가 한 종목의 지난 종가를 가볍게 받는 데 씁니다.
+
+배포할 때마다 새로 만들고 저장소에는 올리지 않습니다.
+series/<이름>/<번호>.json = {"days": [[날짜, 마감 시각], …], "closes": {종목 코드: [날짜 순서대로의 종가, 없으면 null]}}
+번호는 종목 코드의 글자 값을 더해 SHARDS로 나눈 나머지입니다. site/auto.js의 shardOf와 같아야 합니다.
+"""
+import shutil
+
+from update import DATA, read, write
+
+SHARDS = 64
+SERIES = DATA / "series"
+
+
+def shard_of(code):
+    return sum(map(ord, code)) % SHARDS
+
+
+def main():
+    shutil.rmtree(SERIES, ignore_errors=True)
+    for name, days in read(DATA / "history" / "index.json", {}).items():
+        shards = [{"days": days, "closes": {}} for _ in range(SHARDS)]
+        for i, (day, _) in enumerate(days):
+            for code, close in read(DATA / "history" / name / f"{day}.json", {}).items():
+                shards[shard_of(code)]["closes"].setdefault(code, [None] * len(days))[i] = close
+        for n, shard in enumerate(shards):
+            write(SERIES / name / f"{n}.json", shard)
+
+
+if __name__ == "__main__":
+    main()
