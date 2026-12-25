@@ -142,7 +142,8 @@ def collect(name, day, closes, old):
                 recent = {d: closes[d][code] for d in sorted(closes)[-WINDOW:] if code in closes[d]}
                 pays = merge(pays, hidden(recent, naver_adjusted(code)))
             # 새로 받은 금액을 쓰되, 네이버에서만 찾아 저장해 둔 지난 분배금은 남긴다.
-            return code, merge(pays, [p for p in saved if near(p[0], [d for d, _ in pays]) is None])
+            known = [d for d, _ in pays]
+            return code, sorted(pays + [p for p in saved if not known or p[0] < known[0] or near(p[0], known) is None])
         except Exception:
             failed.append(code)
             return code, saved
