@@ -239,9 +239,13 @@ def us_book(stocks):
         raise PriceError("미국 종목 목록이 비어 있어요.")
     if any(s["marketStatus"] == "OPEN" for s in stocks):
         raise MarketOpen("미국 장이 열려 있어 종가가 아직 없어요.")
-    day = max(s["localTradedAt"][:10] for s in stocks)
+    # 주식을 합치거나 나누는 종목은 장이 열리기 전에 날짜만 먼저 바뀐다. 가장 많은 종목이 거래된 날을 쓰고 그런 종목은 뺀다.
+    day = Counter(s["localTradedAt"][:10] for s in stocks).most_common(1)[0][0]
+    stocks = [s for s in stocks if s["localTradedAt"][:10] <= day]
     # 일찍 닫는 날도 있어서, 그날 가장 많은 종목이 끝난 시각을 마감 시각으로 본다.
     closed_at = Counter(s["localTradedAt"] for s in stocks if s["localTradedAt"][:10] == day).most_common(1)[0][0]
+    if closed_at[11:13] < "12":  # 일찍 닫는 날도 오후 1시에 닫는다.
+        raise PriceError(f"미국 장 마감 시각이 이상해요: {closed_at}")
     # 거래가 뜸한 종목은 마지막 종가를 쓰되, 열흘 넘게 거래가 없으면 뺀다.
     oldest = (datetime.strptime(day, "%Y-%m-%d") - timedelta(days=10)).strftime("%Y-%m-%d")
     rows = {}

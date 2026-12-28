@@ -38,12 +38,21 @@ def write(path, value):
     path.write_text(json.dumps(value, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
 
+def copied(name, day, book, saved):
+    """앞날 가격이 날짜만 바뀌어 온 것인지. 보통은 열에 아홉 종목의 가격이 바뀐다."""
+    before = max((d for d in saved if d < day), default=None)
+    old = read(DATA / "history" / name / f"{before}.json", {}) if before else {}
+    both = [(old[code], price) for code, price in book["close"].items() if code in old]
+    return len(both) > 0 and sum(a == b for a, b in both) > 0.8 * len(both)
+
+
 def update_book(name, fetch, least):
     index = read(DATA / "history" / "index.json", {})
     saved = dict(index.get(name, []))
     snapshots = [(at, book) for at, book in fetch() if len(book) >= least]
+    snapshots = [(at, book) for at, book in snapshots if at[:10] in saved or not copied(name, at[:10], book, saved)]
     if not snapshots:
-        raise prices.PriceError("종목 수가 너무 적어요. 자료가 덜 온 것 같아요.")
+        raise prices.PriceError("종목 수가 너무 적거나 앞날과 가격이 같아요. 자료가 덜 온 것 같아요.")
     for closed_at, book in snapshots:
         day = closed_at[:10]
         if day not in saved:  # 확정된 종가는 다시 쓰지 않는다.
