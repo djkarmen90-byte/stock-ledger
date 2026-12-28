@@ -12,6 +12,7 @@ from pathlib import Path
 
 PLANS = Path(__file__).parent / "site" / "data" / "ai" / "plans.json"
 SIZE = 10
+SCREEN = 20  # AI 분석에서 보고서를 읽을 회사 수
 
 
 def period(day):
@@ -34,12 +35,12 @@ def facts(m, price):
     return {"growth": m["growth"], "margin": m["margin"], "better": better, "earnings": part(m["net"]), "cash": part(m["fcf"])}
 
 
-def by_numbers(companies, stocks):
+def by_numbers(companies, stocks, size=SIZE):
     prices = {code: (name, price) for code, name, price in stocks}
     table = {code: facts(m, prices[code][1]) for code, m in companies.items() if code in prices}
     parts = [ranks({code: f[key] for code, f in table.items()}) for key in ("growth", "margin", "better", "earnings", "cash")]
     score = {code: sum(p[code] for p in parts) / len(parts) for code in table}
-    best = sorted(score, key=lambda code: (-score[code], code))[:SIZE]
+    best = sorted(score, key=lambda code: (-score[code], code))[:size]
     return [{"code": c, "name": prices[c][0], "weight": 100 // SIZE, "score": round(score[c]), **table[c]} for c in best]
 
 

@@ -126,3 +126,11 @@ input[type=date]::-webkit-date-and-time-value { text-align: left; }
 .pick-why summary { justify-content: space-between; gap: 12px; color: var(--ink); }
 .pick-why .rows { margin-top: 8px; }
 .check small { margin-left: auto; white-space: normal; text-align: right; max-width: 45%; }
+/* AI 분석의 예측과 채점 */
+.forecast { border-top: 1px solid var(--line); margin-top: 10px; padding-top: 10px; font-size: .9375rem; }
+.card .forecast .row { flex-wrap: nowrap; }
+.chance { flex: none; font-size: 1.25rem; line-height: 1.2; color: var(--main); }
+.hit { color: var(--main); font-weight: 700; } .miss { color: var(--warn-ink); font-weight: 700; }
+a { color: var(--main); min-height: 40px; display: flex; align-items: center; }
+.periods { margin: 10px 0; }
+main > .card, .wide + .card, main > .sub + .wide { margin-top: 10px; }

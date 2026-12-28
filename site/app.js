@@ -6,6 +6,7 @@ import { parseHoldings, putHolding, realDividends, valueHolding } from './real.j
 import { LONG, RULES, assetsOf, backtest, checkRule, describe, fxBefore, runAuto, shardOf, startAuto, stopAuto } from './auto.js';
 import { CYCLES, MAX_ASSETS } from './mix.js';
 import { MODELS, followRule } from './follow.js';
+import { ITEMS, describeForecast, percent, tally } from './forecast.js';
 import { MAX_ACCOUNTS, parseAccounts } from './accounts.js';
 
 const KEY = 'stock-ledger'; // 첫 계좌의 장부. 다른 계좌는 뒤에 ':번호'를 붙인다.
@@ -16,7 +17,7 @@ const VIEW_KEY = 'stock-ledger-view';
 const VERSION = '__VERSION__'; // 배포할 때 version.json과 같은 값으로 바뀐다.
 const $ = (s) => document.querySelector(s);
 const main = $('#main');
-const state = { tab: 'home', market: 'KR', buyCode: null, sellCode: null, edit: null, draft: null, period: null, data: {}, books: {}, pays: {}, loaded: false };
+const state = { tab: 'home', market: 'KR', buyCode: null, sellCode: null, edit: null, draft: null, report: null, period: null, data: {}, books: {}, pays: {}, loaded: false };
 
 // ---- 저장
 const keyOf = (id) => (id === '1' ? KEY : `${KEY}:${id}`);
@@ -29,7 +30,7 @@ const saveAccounts = ({ current, list }) => localStorage.setItem(ACCOUNTS_KEY, J
 const load = (id = accounts().current) => JSON.parse(localStorage.getItem(keyOf(id)) ?? 'null');
 const save = (ledger, id = accounts().current) => localStorage.setItem(keyOf(id), JSON.stringify(ledger));
 const accountName = (id = accounts().current) => accounts().list.find((a) => a.id === id)?.name;
-const editing = () => state.edit || state.draft; // 입력 중인 화면은 새로 그리지 않는다.
+const editing = () => state.edit || state.draft || state.report; // 입력하거나 펼쳐 읽는 화면은 새로 그리지 않는다.
 const loadReal = () => JSON.parse(localStorage.getItem(REAL_KEY) ?? '[]');
 const saveReal = (list) => localStorage.setItem(REAL_KEY, JSON.stringify(list));
 
@@ -109,7 +110,9 @@ async function loadPrices() {
   await Promise.all(['kr', 'kr_etf', 'us', 'fx'].map(async (name) => {
     state.data[name] = await getJson(name) ?? state.data[name]; // 못 받으면 이미 받은 종가를 계속 쓴다.
   }));
-  [state.days, state.plans] = (await Promise.all(['history/index', 'ai/plans'].map(getJson))).map((v, i) => v ?? [state.days, state.plans][i]);
+  await Promise.all(Object.entries({ days: 'history/index', plans: 'ai/plans', reports: 'ai/reports', results: 'ai/results' }).map(async ([key, name]) => {
+    state[key] = await getJson(name) ?? state[key];
+  }));
   state.books = { KR: toBook('kr', 'kr_etf'), US: toBook('us') };
   await loadPays(loadReal());
   state.loaded = true;
@@ -384,6 +387,7 @@ const autoCard = ({ rule, on, note, last }) => `<h2>자동매매</h2><section cl
 
 // 마지막으로 고른 회사와 고른 까닭
 function pickCards(model) {
+  if (model === 'ai') return aiCards();
   const plan = state.plans?.[model]?.at(-1), pct = (v) => (v === null ? '모름' : `${(v * 100).toFixed(1)}%`);
   if (!plan) return '<p class="note">고른 회사 목록을 받지 못했어요. 인터넷 연결을 확인해 주세요.</p>';
   return `<p class="sub">${longDay(plan.day)} 종가와 그때까지 나온 공시로 골랐어요. 점수는 50곳 가운데 순위로 매겨서 100이 가장 높아요.</p>
@@ -392,8 +396,63 @@ function pickCards(model) {
       ${summaryRow('시가총액 대비 순이익', pct(p.earnings))}${summaryRow('시가총액 대비 남는 현금', pct(p.cash))}</div></details></section>`).join('')}`;
 }
 
+// ---- AI 분석
+const NO_REPORT = '<p class="note">AI 분석을 받지 못했어요. 인터넷 연결을 확인해 주세요.</p>';
+// 숫자로 추린 것과 보고서를 어디까지 읽었는지 밝힌다.
+const howRead = (r) => `${longDay(r.day)}까지 나온 공시로 미국 큰 회사 ${r.from}곳을 숫자로 견주어 ${r.companies.length}곳을 추렸어요. AI는 이 ${r.companies.length}곳의 사업보고서에서 주요 부분을 읽고 ${r.companies.filter((c) => c.picked).length}곳을 골랐어요. 나머지 ${r.from - r.companies.length}곳의 보고서는 읽지 않았어요.`;
+const HOW_SCORED = '점수는 숫자 점수(50곳 가운데 순위)와 글 점수를 반씩 섞었어요. 글 점수는 사업 방향, 경쟁력, 위험을 각각 1~5점으로 매겨 100점으로 바꾼 거예요. 위험은 점수가 높을수록 덜 위험해요.';
+
+const scoreRows = (c) => `<div class="rows">${summaryRow('숫자 점수', `${c.numbers}점`)}${summaryRow('글 점수', `${c.text}점`)}</div>
+  <div class="rows">${Object.entries(ITEMS).map(([k, name]) => `<div class="row"><b>${name}</b><b>${c.scores[k].score} / 5</b></div><p class="sub">${esc(c.scores[k].why)}</p>`).join('')}</div>`;
+
+function aiCards() {
+  const report = state.reports?.at(-1);
+  if (!report) return NO_REPORT;
+  return `<p class="sub">${howRead(report)} ${HOW_SCORED}</p><button class="wide" data-act="openReport">회사별 예측과 확률 보기</button>
+    ${report.companies.filter((c) => c.picked).map((c) => `<section class="card"><details class="pick-why"><summary><span>${esc(c.name)}<small>${esc(c.code)}</small></span><b>${c.score}점</b></summary>${scoreRows(c)}</details></section>`).join('')}`;
+}
+
+const RESULT = { hit: ['맞음', 'hit'], miss: ['틀림', 'miss'], none: ['채점 못 함', 'sub'] };
+function forecastRow(p, basis) {
+  const text = describeForecast(p, basis), done = state.results?.[p.id], [label, css] = RESULT[done?.result] ?? ['기다리는 중', 'sub'];
+  return `<div class="forecast"><div class="row"><span>${text.claim}</span><b class="chance"><small>확률</small>${p.probability}%</b></div>
+    <p class="sub">${text.now} · ${text.wrong}</p>
+    <p class="${css}">${label}${done?.value === undefined ? '' : ` · 실제 ${percent(done.value)}`}</p></div>`;
+}
+
+// 채점 성적. 아직 채점한 것이 없으면 언제 시작하는지 알려 준다.
+function scoreCard(reports) {
+  const all = reports.flatMap((r) => r.companies.flatMap((c) => c.predictions)), t = tally(all, state.results ?? {});
+  const next = all.filter((p) => !state.results?.[p.id]).map((p) => p.end).sort()[0];
+  return `<section class="card"><div class="row"><b>채점 결과${reports.length > 1 ? ' (모든 분기)' : ''}</b><b>${t.done ? `${t.done}개 가운데 ${t.hit}개 맞음` : '아직 없어요'}</b></div>
+    ${t.done ? `<div class="rows">${summaryRow('AI가 말한 확률(평균)', percent(t.said))}${summaryRow('실제로 맞은 비율', percent(t.right))}${summaryRow('예측 점수', t.brier.toFixed(3))}</div>
+      <p class="sub">두 비율이 비슷할수록 확률을 잘 매긴 거예요. 예측 점수는 0에 가까울수록 좋아요. 모두 50%라고 찍으면 0.25예요.</p>` : ''}
+    <div class="rows">${summaryRow('기다리는 예측', `${t.waiting}개`)}${t.none ? summaryRow('채점하지 못한 예측', `${t.none}개`) : ''}</div>
+    ${next ? `<p class="sub">가장 이른 예측은 ${longDay(next)}에 끝나는 분기예요. 회사가 그 분기 실적을 SEC에 내면(보통 한두 달 뒤) 자동으로 채점해요.</p>` : ''}</section>`;
+}
+
+function forecastView() {
+  const reports = state.reports ?? [], report = reports.find((r) => r.period === state.report);
+  const back = '<button class="wide" data-act="closeReport">돌아가기</button>';
+  if (!report) { main.innerHTML = `<div class="stack">${NO_REPORT}${back}</div>`; return; }
+  const card = (c) => `<section class="card"><div class="row"><b>${esc(c.name)} <span class="sub">${esc(c.code)}</span></b><b>${c.score}점</b></div>
+    <p class="sub">${esc(c.why)}</p>${c.predictions.map((p) => forecastRow(p, c.basis)).join('')}
+    <details><summary>점수와 근거 보기</summary>${scoreRows(c)}
+      <div class="rows"><p class="sub">읽은 보고서 (영어)</p>${c.filings.map((f) => `<a href="${esc(f.url)}" target="_blank" rel="noopener">${f.form === '10-K' ? '연간 보고서' : '분기 보고서'} ${esc(f.form)} · ${longDay(f.period)}까지</a>`).join('')}</div></details></section>`;
+  const list = (picked) => report.companies.filter((c) => c.picked === picked).map(card).join('');
+  main.innerHTML = `<h2 class="first">AI 예측과 채점</h2>${back}
+    ${reports.length > 1 ? `<div class="seg months periods">${reports.map((r) => `<button data-period-report="${r.period}" aria-pressed="${r === report}">${r.period.replace('-', '.')}</button>`).join('')}</div>` : ''}
+    ${scoreCard(reports)}
+    <section class="card"><details class="test"><summary>어떻게 골랐나요?</summary><div class="stack"><p class="sub">${howRead(report)}</p>
+      <p class="sub">보고서를 처음부터 끝까지 읽은 것은 아니에요. 사업 소개, 위험 요인, 실적 설명과 계약·큰 고객·소송·특허를 다룬 부분을 골라 읽었어요.</p>
+      <p class="sub">${HOW_SCORED}</p><p class="sub">한 번 올린 점수와 예측은 고치지 않아요. 채점은 회사가 SEC에 낸 숫자로 해요.</p></div></details></section>
+    <p class="note">% 숫자는 AI가 어림한 확률이에요. 투자 권유가 아니고, 틀릴 수 있어요.</p>
+    <h2>담은 회사 ${report.companies.filter((c) => c.picked).length}곳</h2>${list(true)}
+    <h2>읽었지만 담지 않은 회사 ${report.companies.filter((c) => !c.picked).length}곳</h2>${list(false)}${back}`;
+}
+
 // ---- 계좌 추가
-const newDraft = () => ({ type: 'ma', name: '', start: num(load().start), market: 'KR', code: null, every: 'month', monthday: '1', weekday: 1, amount: '300,000', up: '10', down: '5', drop: '5', again: false, assets: [], cycle: 'month', equal: true, model: 'numbers', twin: true });
+const newDraft = () => ({ type: 'ma', name: '', start: num(load().start), market: 'KR', code: null, every: 'month', monthday: '1', weekday: 1, amount: '300,000', up: '10', down: '5', drop: '5', again: false, assets: [], cycle: 'month', equal: true, model: 'numbers', twin: !accounts().list.some(({ id }) => { const r = load(id).auto?.rule; return r?.type === 'hold' && r.code === 'SPY'; }) }); // 비교 계좌가 이미 있으면 또 만들지 않는다.
 
 function draftRule() {
   if (state.draft.type === 'follow') return followRule(state.draft.model, state.plans);
@@ -442,7 +501,7 @@ function accountForm() {
     ${won('start', '시작 금액 (원)')}
     <label>전략</label><div class="found rules">${Object.entries(RULES).map(([k, r]) => pick('rule', k, d.type === k, r.name, r.about)).join('')}${pick('rule', 'manual', manual, '직접 매매', '자동매매 없이 내가 직접 사고팔아요.')}</div>
     ${mix ? mixFields(d) : ''}
-    ${follow ? `${room ? `<label class="check"><input type="checkbox" data-twin${d.twin ? ' checked' : ''}>비교 계좌도 함께 만들기<small>같은 돈으로 미국 S&amp;P500 ETF(SPY)를 사서 그대로 둬요.</small></label>` : ''}<h2>고른 회사</h2>${pickCards(d.model)}` : ''}
+    ${follow ? `<label>고르는 방법</label><div class="found rules">${Object.entries(MODELS).map(([k, m]) => pick('model', k, d.model === k, m.name, m.about)).join('')}</div>${room ? `<label class="check"><input type="checkbox" data-twin${d.twin ? ' checked' : ''}>비교 계좌도 함께 만들기<small>같은 돈으로 미국 S&amp;P500 ETF(SPY)를 사서 그대로 둬요.</small></label>` : ''}<h2>고른 회사</h2>${pickCards(d.model)}` : ''}
     ${manual || follow || (mix && d.assets.length >= MAX_ASSETS) ? '' : !mix && d.code ? `<label>종목</label><div class="card row pick"><b>${esc(book(d.market)?.get(d.code)?.name ?? d.code)}</b><button class="small" data-act="otherStock">바꾸기</button></div>`
       : `<div class="seg"><button data-market="KR" aria-pressed="${d.market === 'KR'}">국내</button><button data-market="US" aria-pressed="${d.market === 'US'}">미국</button></div>
         <label>${mix ? '종목 더하기' : '종목'}<input type="text" id="search" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="종목 이름이나 코드로 검색"></label><div id="found"></div>`}
@@ -462,6 +521,9 @@ function accountForm() {
   showRule();
 }
 
+// 고른 회사를 모두 1주 이상 담는 데 드는 금액. 주가와 환율이 조금 움직여도 되게 3%를 더해 10만원 단위로 올린다.
+const needFor = (rule) => Math.ceil(Math.max(...Object.entries(rule.plans.at(-1).weights).map(([code, w]) => { const q = quote(code, 'US'); return q ? q.price * q.fx * 103 / w : 0; })) / 1e5) * 1e5;
+
 // 만들기 전에 어떻게 움직일지 문장으로 보여 준다.
 function showRule() {
   if ($('#test')) $('#test').innerHTML = ''; // 값을 바꾸면 앞서 돌려 본 결과는 맞지 않는다.
@@ -469,7 +531,7 @@ function showRule() {
   let text = '', warn = false;
   const mix = state.draft.type === 'mix', follow = state.draft.type === 'follow';
   if (follow || (mix ? state.draft.assets.length > 1 : state.draft.type !== 'manual' && state.draft.code)) {
-    try { text = `${mix || follow ? '' : `${esc(draftRule().name)} · `}${esc(describe(checkRule(draftRule())))}`; } catch (e) { if (!(e instanceof LedgerError)) throw e; text = esc(e.message); warn = true; }
+    try { text = `${mix || follow ? '' : `${esc(draftRule().name)} · `}${esc(describe(checkRule(draftRule())))}${follow ? ` 회사마다 1주 이상 사려면 지금은 ${wonWords(needFor(draftRule()))}쯤 있어야 해요.` : ''}`; } catch (e) { if (!(e instanceof LedgerError)) throw e; text = esc(e.message); warn = true; }
   }
   $('#rule').innerHTML = text && `<p class="note${warn ? ' warn' : ''}">${text}${warn ? '' : `<br><span class="sub">${state.draft.type === 'dca' ? '정한 날의 종가로 사요.' : mix || follow ? '비율이 커진 종목을 먼저 팔고, 체결되면 그 돈으로 모자란 종목을 사요. 주문은 다음 거래일 종가로 체결돼요.' : '그날 종가를 보고 정하고, 다음 거래일 종가로 체결돼요.'} 앱을 안 열어도 다음에 열 때 밀린 날까지 계산해요.</span>`}</p>`;
 }
@@ -557,6 +619,7 @@ async function autoData(rule) {
 }
 
 function homeView(acc) {
+  if (state.report) { forecastView(); return; }
   if (state.draft) { accountForm(); return; }
   if (state.edit) { realForm(); return; }
   if (localStorage.getItem(VIEW_KEY) === 'real') { realView(); return; }
@@ -780,7 +843,7 @@ const actions = {
     for (const { id } of old) if (!next.list.some((a) => a.id === id)) localStorage.removeItem(keyOf(id));
     if (real) saveReal(real);
     if (rates) saveRates(rates);
-    Object.assign(state, { edit: null, draft: null, tab: 'home', buyCode: null, sellCode: null, restoring: null });
+    Object.assign(state, { edit: null, draft: null, report: null, tab: 'home', buyCode: null, sellCode: null, restoring: null });
     render();
     notice('백업한 장부를 불러왔어요.');
   },
@@ -794,6 +857,9 @@ const actions = {
     notice(rest.length ? `‘${name}’ 계좌를 지웠어요.` : '새 장부로 시작해요.');
   },
   addAccount() { state.draft = newDraft(); notice(''); render(); scrollTo({ top: 0 }); },
+  // 계좌를 만들다가 열어도 입력하던 값과 보던 자리로 돌아온다.
+  openReport() { state.back = scrollY; state.report = state.reports.at(-1).period; notice(''); render(); scrollTo({ top: 0 }); },
+  closeReport() { state.report = null; render(); scrollTo({ top: state.back }); },
   closeDraft() { state.draft = null; render(); scrollTo({ top: 0 }); },
   otherStock() { state.draft.code = null; render(); $('#search').focus(); },
   async testRule() {
@@ -851,7 +917,7 @@ document.addEventListener('click', async (e) => {
   const b = e.target.closest('button');
   if (!b) return;
   try {
-    if (b.dataset.tab) { state.tab = b.dataset.tab; state.edit = state.draft = null; notice(''); render(); scrollTo({ top: 0 }); }
+    if (b.dataset.tab) { state.tab = b.dataset.tab; state.edit = state.draft = state.report = null; notice(''); render(); scrollTo({ top: 0 }); }
     else if (b.dataset.view) { localStorage.setItem(VIEW_KEY, b.dataset.view); render(); }
     else if (b.dataset.edit) {
       const h = loadReal().find((x) => x.code === b.dataset.edit);
@@ -861,6 +927,8 @@ document.addEventListener('click', async (e) => {
     }
     else if (b.dataset.account) { saveAccounts({ ...accounts(), current: b.dataset.account }); Object.assign(state, { buyCode: null, sellCode: null }); render(); }
     else if (b.dataset.rule) { state.draft.type = b.dataset.rule; render(); }
+    else if (b.dataset.model) { state.draft.model = b.dataset.model; render(); }
+    else if (b.dataset.periodReport) { state.report = b.dataset.periodReport; render(); }
     else if (b.dataset.cycle) { state.draft.cycle = b.dataset.cycle; render(); }
     else if (b.dataset.drop) { state.draft.assets.splice(Number(b.dataset.drop), 1); splitEvenly(state.draft); render(); }
     else if (state.draft?.type === 'mix' && b.dataset.code) addAsset(b.dataset.code);
@@ -938,7 +1006,7 @@ async function updateApp() {
   sessionStorage.setItem('updated-to', latest.version);
   await (await navigator.serviceWorker?.getRegistration())?.update().catch(() => {});
   // 브라우저에 남은 예전 파일을 새 파일로 바꿔 놓고 다시 연다.
-  await Promise.all(['./', 'app.js', 'matrix.js', 'ledger.js', 'rates.js', 'real.js', 'auto.js', 'mix.js', 'follow.js', 'accounts.js', 'style.css'].map((f) => fetch(f, { cache: 'reload' }).catch(() => {})));
+  await Promise.all(['./', 'app.js', 'matrix.js', 'ledger.js', 'rates.js', 'real.js', 'auto.js', 'mix.js', 'follow.js', 'forecast.js', 'accounts.js', 'style.css'].map((f) => fetch(f, { cache: 'reload' }).catch(() => {})));
   location.reload();
   return true;
 }

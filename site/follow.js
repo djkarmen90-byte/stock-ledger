@@ -4,8 +4,8 @@
 import { LedgerError } from './ledger.js';
 
 export const MODELS = {
-  numbers: { name: '숫자 규칙', about: '공시 숫자 다섯 가지로 순위를 매겨 높은 10곳을 똑같이 담아요.' },
-  ai: { name: 'AI 분석', about: '공시 숫자와 사업보고서를 AI가 읽고 골라요.' },
+  numbers: { name: '숫자 규칙', about: '공시 숫자 다섯 가지로 순위를 매겨 높은 10곳을 똑같이 담아요.', when: '3·6·9·12월에 새로 고르고,' },
+  ai: { name: 'AI 분석', about: '숫자로 20곳을 추린 뒤, AI가 사업보고서를 읽고 10곳을 골라 똑같이 담아요.', when: 'AI가 새로 분석한 목록이 올라오면' },
 };
 
 export function followRule(model, plans) {
@@ -24,4 +24,4 @@ export function checkFollow(r) {
   return { type: 'follow', model: r.model, assets: r.assets.map(({ code, name, market, source }) => ({ code, name, market, source })), plans: r.plans.map(({ at, weights }) => ({ at, weights: { ...weights } })) };
 }
 
-export const describeFollow = (r) => `${MODELS[r.model].about} 3·6·9·12월에 새로 고르고, 다음 거래일 종가부터 바꿔 담아요.`;
+export const describeFollow = (r) => `${MODELS[r.model].about} ${MODELS[r.model].when} 다음 거래일 종가부터 바꿔 담아요.`;
