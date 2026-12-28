@@ -1,5 +1,6 @@
 // 자산배분: 여러 종목을 정한 비율로 담고, 정한 때마다 비율을 다시 맞춥니다.
 // 국내와 미국은 거래일과 마감 시각이 달라서, 두 시장의 장 마감을 시간 순서로 늘어놓고 하나씩 계산합니다.
+// 기업 분석(follow.js)도 같은 계산을 쓰는데, 비율이 정해져 있지 않고 새 목록이 나올 때마다 바뀝니다.
 // 비율을 맞출 때는 많아진 종목을 먼저 팔고, 모두 체결되면 그 돈으로 모자란 종목을 삽니다(phase가 'buy'인 동안 기다림).
 import { LEAST_DAYS, LONG, fxBefore, jumped, stopAuto } from './auto.js';
 import { LedgerError, account, available, fillOrders, maxBuyable, open, orders, payDividends, placeOrder, toWon } from './ledger.js';
@@ -32,6 +33,11 @@ const periodOf = (cycle, day) => ({
   month: day.slice(0, 7), quarter: `${day.slice(0, 4)}-${Math.floor((Number(day.slice(5, 7)) - 1) / 3) + 1}`, year: day.slice(0, 4), never: '',
 })[cycle];
 
+// 그 시각에 쓰는 목록(기업 분석만)과 종목별 목표 비율(%), 지금 주기의 이름
+const planAt = (r, t) => r.plans.findLast((p) => Date.parse(p.at) <= t) ?? r.plans[0];
+const weightsAt = (r, t) => (r.plans ? r.assets.map((a) => planAt(r, t).weights[a.code] ?? 0) : r.assets.map((a) => a.weight));
+const nowPeriod = (r, day, t) => (r.plans ? planAt(r, t).at : periodOf(r.cycle, day));
+
 // 모든 종목의 장 마감을 시간 순서로. 한 시장의 종가가 늦게 들어와도 순서가 바뀌지 않게, 모두 들어온 때까지만 쓴다.
 function timeline(series) {
   const events = new Map();
@@ -55,6 +61,7 @@ function valueOf(ledger, prices, fxs) {
 
 const noteOf = (ledger, prices, fxs) => {
   const { values, total } = valueOf(ledger, prices, fxs), part = (v) => `${(v / total * 100).toFixed(1)}%`;
+  if (ledger.auto.rule.plans) return `지금 ${values.filter((v) => v > 0).length}개 회사를 담고 있어요. 현금은 ${part(total - values.reduce((a, b) => a + b, 0))}예요.`;
   return `지금 비율: ${ledger.auto.rule.assets.map((a, k) => `${a.name} ${part(values[k])}`).join(', ')}, 현금 ${part(total - values.reduce((a, b) => a + b, 0))}`;
 };
 
@@ -63,12 +70,12 @@ function balance(ledger, prices, fxs, rates, day, at, now = false) {
   const { rule: r, phase, period } = ledger.auto;
   if (orders(ledger).length) return ledger;
   const { values, total } = valueOf(ledger, prices, fxs);
-  const gaps = r.assets.map((a, k) => total * a.weight / 100 - values[k]);
+  const weights = weightsAt(r, +at), gaps = weights.map((w, k) => total * w / 100 - values[k]), { qty: held } = available(ledger);
   const place = (l, k, side, qty) => (qty > 0 ? placeOrder(l, { side, ...r.assets[k], qty, price: prices[k], fx: fxs[k] }, rates, at) : l);
   if (phase !== 'buy') {
-    if (!now && periodOf(r.cycle, day) === period) return ledger;
-    ledger = withAuto(ledger, { period: periodOf(r.cycle, day) });
-    gaps.forEach((gap, k) => { if (gap < 0) ledger = place(ledger, k, 'sell', Math.floor(-gap / (prices[k] * fxs[k]))); });
+    if (!now && nowPeriod(r, day, +at) === period) return ledger;
+    ledger = withAuto(ledger, { period: nowPeriod(r, day, +at) });
+    gaps.forEach((gap, k) => { if (gap < 0) ledger = place(ledger, k, 'sell', weights[k] ? Math.floor(-gap / (prices[k] * fxs[k])) : held(r.assets[k].code)); });
     if (orders(ledger).length) return withAuto(ledger, { phase: 'buy' });
   }
   const { cash } = available(ledger), short = gaps.reduce((n, gap) => n + Math.max(0, gap), 0), scale = Math.min(1, cash / short);
@@ -86,8 +93,8 @@ export function startMix(ledger, r, series, fxByDay, rates, now) {
   if (fxs.some((fx) => !fx)) throw new LedgerError('환율을 받지 못했어요. 잠시 뒤 다시 시도해 주세요.');
   const next = { ...ledger, auto: { rule: r, on: true, since: now.toISOString(), last: null, note: '', seen: null, period: '', phase: null } };
   const { total } = valueOf(next, known, fxs);
-  const poor = r.assets.find((a, k) => maxBuyable(Math.floor(total * a.weight / 100), known[k], fxs[k], a.market, rates) < 1);
-  if (poor) throw new LedgerError(`‘${poor.name}’ 몫이 1주 가격보다 적어요. 시작 금액이나 비율을 늘려 주세요.`);
+  const weights = weightsAt(r, +now), poor = r.assets.find((a, k) => weights[k] > 0 && maxBuyable(Math.floor(total * weights[k] / 100), known[k], fxs[k], a.market, rates) < 1);
+  if (poor) throw new LedgerError(`‘${poor.name}’ 몫이 1주 가격보다 적어요. 시작 금액${r.plans ? '을' : '이나 비율을'} 늘려 주세요.`);
   const today = now.toLocaleDateString('sv-SE', { timeZone: 'Asia/Seoul' });
   return balance(withAuto(next, { note: noteOf(next, known, fxs) }), known, fxs, rates, today, now, true);
 }

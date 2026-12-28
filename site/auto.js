@@ -2,7 +2,8 @@
 // 앱이 꺼져 있던 날도 다시 열었을 때 순서대로 계산합니다. 그날까지의 종가만 보고 정하고, 체결은 그다음 거래일 종가로 합니다.
 // (정기 매수만 날짜가 미리 정해져 있어 그날 종가로 삽니다.)
 // 자동매매 계좌는 장부에 auto = { rule, on, since, last, note }가 붙습니다. last는 마지막으로 계산한 거래일입니다.
-// 자산배분은 mix.js에서 계산하고 seen, period, phase가 더 붙습니다.
+// 자산배분과 기업 분석은 mix.js에서 계산하고 seen, period, phase가 더 붙습니다.
+import { checkFollow, describeFollow } from './follow.js';
 import { backtestMix, checkMix, describeMix, runMix, startMix } from './mix.js';
 import { LedgerError, account, available, cancelOrder, fillOrders, maxBuyable, open, orders, payDividends, placeOrder, toWon } from './ledger.js';
 
@@ -17,9 +18,10 @@ export const RULES = {
   dip: { name: '떨어지면 사기', about: '최근 높은 가격에서 정한 만큼 떨어지면 나눠 사고, 오르면 모두 팔아요.', fields: ['drop', 'amount', 'up'] },
   ma: { name: '이동평균', about: `최근 ${SHORT}일 평균이 ${LONG}일 평균보다 높으면 사고, 낮아지면 모두 팔아요.`, fields: [] },
   mix: { name: '자산배분', about: '여러 종목을 정한 비율로 나눠 담고, 정한 때마다 비율을 다시 맞춰요.', fields: [] },
+  follow: { name: '기업 분석', about: '미국 기업 50곳의 실적을 보고 고른 회사를 담아요. 분기마다 다시 골라요.', fields: [] },
 };
 
-// 규칙에 들어 있는 종목들. 자산배분만 여러 개다.
+// 규칙에 들어 있는 종목들. 자산배분과 기업 분석만 여러 개다.
 export const assetsOf = (rule) => rule.assets ?? [rule];
 
 // 규칙이 올바른지 확인하고 필요한 값만 남깁니다. 틀리면 LedgerError.
@@ -29,6 +31,7 @@ export function checkRule(r) {
   const between = (v, a, b) => typeof v === 'number' && Number.isFinite(v) && v >= a && v <= b;
   need(r && Object.hasOwn(RULES, r.type), '전략을 골라 주세요.');
   if (r.type === 'mix') return checkMix(r);
+  if (r.type === 'follow') return checkFollow(r);
   need(str(r.code) && str(r.name) && ['kr', 'kr_etf', 'us'].includes(r.source) && r.market === (r.source === 'us' ? 'US' : 'KR'), '종목을 골라 주세요.');
   const out = { type: r.type, code: r.code, name: r.name, market: r.market, source: r.source };
   const has = (f) => RULES[r.type].fields.includes(f);
@@ -49,8 +52,8 @@ export function checkAuto(a) {
   const day = (v) => v === null || (typeof v === 'string' && /^\d{4}-\d\d-\d\d$/.test(v));
   if (!a || typeof a.on !== 'boolean' || Number.isNaN(Date.parse(a.since)) || !day(a.last) || typeof a.note !== 'string' || a.note.length > 1000) throw new LedgerError('자동매매 설정이 올바르지 않아요.');
   const out = { rule: checkRule(a.rule), on: a.on, since: a.since, last: a.last, note: a.note };
-  if (out.rule.type !== 'mix') return out;
-  if (!(a.seen === null || !Number.isNaN(Date.parse(a.seen))) || typeof a.period !== 'string' || a.period.length > 10 || ![null, 'buy'].includes(a.phase)) throw new LedgerError('자동매매 설정이 올바르지 않아요.');
+  if (!out.rule.assets) return out;
+  if (!(a.seen === null || !Number.isNaN(Date.parse(a.seen))) || typeof a.period !== 'string' || a.period.length > 40 || ![null, 'buy'].includes(a.phase)) throw new LedgerError('자동매매 설정이 올바르지 않아요.');
   return { ...out, seen: a.seen, period: a.period, phase: a.phase };
 }
 
@@ -64,6 +67,7 @@ export function describe(r) {
     target: () => `현금으로 모두 사고, 산 가격보다 ${r.up}% 오르거나 ${r.down}% 떨어지면 모두 팔아요. 판 뒤에는 ${r.again ? '다시 사요' : '쉬어요'}.`,
     dip: () => `최근 ${HIGH_DAYS}거래일 최고 종가보다 ${r.drop}% 떨어지면 ${wonText(r.amount)}어치 사고, 마지막에 산 가격보다 또 ${r.drop}% 떨어질 때마다 더 사요. 평균보다 ${r.up}% 오르면 모두 팔아요.`,
     mix: () => describeMix(r),
+    follow: () => describeFollow(r),
     ma: () => `최근 ${SHORT}일 평균이 ${LONG}일 평균보다 높으면 현금으로 모두 사고, 낮아지면 모두 팔아요.`,
   }[r.type]();
 }
@@ -144,7 +148,7 @@ export const steady = (r, closes) => closes.slice(Math.max(0, closes.findLastInd
 // series: { days: [[날짜, 마감 시각], …], closes: [종가 또는 null, …], pays: [[배당락일, 1주당 금액], …] }. 자산배분은 종목 순서대로 담은 배열
 export function startAuto(ledger, rule, series, fxByDay, rates, now = new Date()) {
   const r = checkRule(rule);
-  if (r.type === 'mix') return startMix(ledger, r, series, fxByDay, rates, now);
+  if (r.assets) return startMix(ledger, r, series, fxByDay, rates, now);
   const closes = steady(r, series.closes.filter((c, i) => c && Date.parse(series.days[i][1]) <= now));
   if (!closes.length) throw new LedgerError('이 종목은 지난 종가가 없어서 자동매매를 할 수 없어요.');
   const next = { ...ledger, auto: { rule: r, on: true, since: now.toISOString(), last: null, note: '' } };
@@ -160,7 +164,7 @@ export function stopAuto(ledger, note = '') {
 
 // 아직 계산하지 않은 거래일을 차례로 계산합니다. { ledger, results }를 돌려줍니다.
 export function runAuto(ledger, series, fxByDay, rates) {
-  if (ledger.auto.rule.type === 'mix') return runMix(ledger, series, fxByDay, rates);
+  if (ledger.auto.rule.assets) return runMix(ledger, series, fxByDay, rates);
   const results = [];
   for (let i = 0; i < series.days.length && ledger.auto.on; i++) {
     const { rule: r, since, last } = ledger.auto, [day, closedAt] = series.days[i], price = series.closes[i];
@@ -199,6 +203,7 @@ export const LEAST_DAYS = 5;
 // stocks는 종목마다 { name, code, market, first, last, fx }: 첫날과 마지막 날의 종가, 마지막 환율
 export function backtest(rule, start, whole, fxByDay, rates, { from = '', to = '9999' } = {}) {
   if (from > to) throw new LedgerError('끝나는 날이 시작하는 날보다 빨라요.');
+  if (rule.type === 'follow') throw new LedgerError('기업 분석은 지난 종가로 돌려볼 수 없어요. 지금 아는 실적으로 과거를 고르게 되기 때문이에요.');
   if (rule.type === 'mix') return backtestMix(rule, start, whole, fxByDay, rates, { from, to });
   const all = whole.days.map(([day, closedAt], i) => ({ day, closedAt, close: whole.closes[i] })).filter((d) => d.close && d.day <= to);
   const traded = all.slice(all.length - steady(rule, all.map((d) => d.close)).length);

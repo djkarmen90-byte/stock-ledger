@@ -122,3 +122,7 @@ input[type=date]::-webkit-date-and-time-value { text-align: left; }
 .trade { border-top: 1px solid var(--line); padding: 8px 0; font-size: .9375rem; }
 .test .rows > p { margin-top: 2px; }
 .versus { gap: 12px; }
+.pick-why { margin: 0; }
+.pick-why summary { justify-content: space-between; gap: 12px; color: var(--ink); }
+.pick-why .rows { margin-top: 8px; }
+.check small { margin-left: auto; white-space: normal; text-align: right; max-width: 45%; }

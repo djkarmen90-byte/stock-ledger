@@ -3,6 +3,7 @@
 - kr.json, kr_etf.json, us.json, fx.json: 가장 최근 값 (화면 표시용)
 - history/<이름>/<날짜>.json: 날짜별 종가 (대기 중인 주문을 맞는 날의 종가로 체결하는 데 씀)
 - dividends/<이름>.json: 종목별 배당과 분배금 (dividends.py)
+- ai/: 미국 기업의 공시 숫자와 고른 회사 (fundamentals.py, picks.py)
 - history/index.json: 저장된 날짜와 장 마감 시각, history/fx.json: 날짜별 환율
 """
 import json
@@ -11,6 +12,8 @@ from datetime import date, timedelta
 from pathlib import Path
 
 import dividends
+import fundamentals
+import picks
 import prices
 
 DATA = Path(__file__).parent / "site" / "data"
@@ -99,6 +102,11 @@ def main():
         except Exception as e:  # 다음 실행에서 다시 받는다.
             print(f"::warning::{name} 배당: {e}")
         print(f"{name} 배당: {read(DATA / 'dividends' / f'{name}.json', {'day': '없음'})['day']}")
+    try:
+        book = read(DATA / "us.json")
+        picks.main(fundamentals.main(book["day"]), book)
+    except Exception as e:  # 다음 실행에서 다시 한다.
+        print(f"::warning::기업 분석: {e}")
     if broken:
         sys.exit(f"종가를 오래 받지 못했어요: {', '.join(broken)}")
 

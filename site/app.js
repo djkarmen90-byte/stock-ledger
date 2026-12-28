@@ -5,6 +5,7 @@ import { DEFAULT_RATES, checkRates } from './rates.js';
 import { parseHoldings, putHolding, realDividends, valueHolding } from './real.js';
 import { LONG, RULES, assetsOf, backtest, checkRule, describe, fxBefore, runAuto, shardOf, startAuto, stopAuto } from './auto.js';
 import { CYCLES, MAX_ASSETS } from './mix.js';
+import { MODELS, followRule } from './follow.js';
 import { MAX_ACCOUNTS, parseAccounts } from './accounts.js';
 
 const KEY = 'stock-ledger'; // 첫 계좌의 장부. 다른 계좌는 뒤에 ':번호'를 붙인다.
@@ -108,7 +109,7 @@ async function loadPrices() {
   await Promise.all(['kr', 'kr_etf', 'us', 'fx'].map(async (name) => {
     state.data[name] = await getJson(name) ?? state.data[name]; // 못 받으면 이미 받은 종가를 계속 쓴다.
   }));
-  state.days = await getJson('history/index') ?? state.days;
+  [state.days, state.plans] = (await Promise.all(['history/index', 'ai/plans'].map(getJson))).map((v, i) => v ?? [state.days, state.plans][i]);
   state.books = { KR: toBook('kr', 'kr_etf'), US: toBook('us') };
   await loadPays(loadReal());
   state.loaded = true;
@@ -146,12 +147,15 @@ async function loadPays(holdings) {
   }));
 }
 
+// 기업 분석은 새로 올라온 회사 목록으로 바꾼 규칙. 받지 못했으면 전에 받은 목록을 그대로 쓴다.
+const freshRule = (rule) => (rule.model && state.plans?.[rule.model]?.length >= rule.plans.length ? followRule(rule.model, state.plans) : rule);
+
 // 규칙에 쓰는 지난 종가. 하나라도 받지 못하면 null
 async function ruleSeries(rule) {
   const all = await Promise.all(assetsOf(rule).map(getSeries));
   return all.every(Boolean) ? (rule.assets ? all : all[0]) : null;
 }
-const stocksOf = (rule) => assetsOf(rule)[0].name + (rule.assets ? ` 외 ${rule.assets.length - 1}종목` : '');
+const stocksOf = (rule) => rule.model ? MODELS[rule.model].name : assetsOf(rule)[0].name + (rule.assets ? ` 외 ${rule.assets.length - 1}종목` : '');
 
 // 배당을 확인할 종목. 결산 배당은 배당락일이 몇 달 지나 금액이 정해지기도 해서, 다 판 종목도 반년은 본다.
 const LATE = 183 * 86400000;
@@ -169,7 +173,7 @@ async function settle() {
   if (!waiting.length && !ledgers.some(([, l]) => l.trades.length || l.auto?.on)) return [];
   const [index, rates] = await Promise.all([getJson('history/index'), getJson('history/fx')]);
   if (!index || !rates) return [];
-  await Promise.all(autos.map(async ([id, l]) => { series[id] = await ruleSeries(l.auto.rule); }));
+  await Promise.all(autos.map(async ([id, l]) => { series[id] = { rule: freshRule(l.auto.rule) }; series[id].data = await ruleSeries(series[id].rule); }));
   for (const [id, l] of waiting) {
     fills[id] = [];
     for (const o of orders(l)) {
@@ -189,9 +193,10 @@ async function settle() {
     .flatMap(([id, l]) => payers(fills[id]?.length ? fillOrders(l, fills[id], loadRates()).ledger : l)).map((t) => [t.code, t]));
   await Promise.all([...paying.values()].map(async (t) => { t.series = await getSeries(t); }));
   for (const { id, name } of accounts().list) {
-    const l = load(id);
+    let l = load(id);
+    if (l.auto?.on && series[id]?.data) l = { ...l, auto: { ...l.auto, rule: series[id].rule } };
     // 받는 사이에 취소한 주문이나 멈춘 자동매매는 여기서 걸러진다.
-    const done = l.auto?.on && series[id] ? runAuto(l, series[id], rates, loadRates())
+    const done = l.auto?.on && series[id]?.data ? runAuto(l, series[id].data, rates, loadRates())
       : !l.auto && fills[id]?.length ? fillOrders(l, fills[id], loadRates()) : { ledger: l, results: [] };
     if (!l.auto?.on) {
       for (const t of payers(done.ledger)) {
@@ -375,12 +380,23 @@ const autoCard = ({ rule, on, note, last }) => `<h2>자동매매</h2><section cl
     ${note ? `<p class="sub">${esc(note)}</p>` : ''}
     <p class="sub">${last ? `${dayLabel(last)} 종가까지 계산했어요.` : on ? '다음 종가가 나오면 시작해요.' : '아직 계산한 날이 없어요.'}</p>
     <button class="wide" data-act="toggleAuto">${on ? '자동매매 멈추기' : '자동매매 다시 켜기'}</button></section>
-  <h2>지난 종가로 돌려보기</h2><div class="stack">${testForm(assetsOf(rule).map((a) => a.source))}</div>`;
+  ${rule.model ? `<h2>고른 회사</h2>${pickCards(rule.model)}` : `<h2>지난 종가로 돌려보기</h2><div class="stack">${testForm(assetsOf(rule).map((a) => a.source))}</div>`}`;
+
+// 마지막으로 고른 회사와 고른 까닭
+function pickCards(model) {
+  const plan = state.plans?.[model]?.at(-1), pct = (v) => (v === null ? '모름' : `${(v * 100).toFixed(1)}%`);
+  if (!plan) return '<p class="note">고른 회사 목록을 받지 못했어요. 인터넷 연결을 확인해 주세요.</p>';
+  return `<p class="sub">${longDay(plan.day)} 종가와 그때까지 나온 공시로 골랐어요. 점수는 50곳 가운데 순위로 매겨서 100이 가장 높아요.</p>
+    ${plan.picks.map((p) => `<section class="card"><details class="pick-why"><summary><span>${esc(p.name)}<small>${esc(p.code)}</small></span><b>${p.score}점</b></summary>
+      <div class="rows">${summaryRow('1년 매출 증가', pct(p.growth))}${summaryRow('이익률', pct(p.margin))}${summaryRow('이익률 변화(1년 전보다)', p.better === null ? '모름' : `${p.better > 0 ? '+' : ''}${(p.better * 100).toFixed(1)}%p`)}
+      ${summaryRow('시가총액 대비 순이익', pct(p.earnings))}${summaryRow('시가총액 대비 남는 현금', pct(p.cash))}</div></details></section>`).join('')}`;
+}
 
 // ---- 계좌 추가
-const newDraft = () => ({ type: 'ma', name: '', start: num(load().start), market: 'KR', code: null, every: 'month', monthday: '1', weekday: 1, amount: '300,000', up: '10', down: '5', drop: '5', again: false, assets: [], cycle: 'month', equal: true });
+const newDraft = () => ({ type: 'ma', name: '', start: num(load().start), market: 'KR', code: null, every: 'month', monthday: '1', weekday: 1, amount: '300,000', up: '10', down: '5', drop: '5', again: false, assets: [], cycle: 'month', equal: true, model: 'numbers', twin: true });
 
 function draftRule() {
+  if (state.draft.type === 'follow') return followRule(state.draft.model, state.plans);
   if (state.draft.type === 'mix') {
     const { assets, cycle } = state.draft;
     return { type: 'mix', cycle, assets: assets.map((a) => ({ ...a, ...stockOf(a), weight: digits(a.weight) })) };
@@ -418,7 +434,7 @@ function showLeft() {
 }
 
 function accountForm() {
-  const d = state.draft, manual = d.type === 'manual', mix = d.type === 'mix', has = (f) => !manual && RULES[d.type].fields.includes(f);
+  const d = state.draft, manual = d.type === 'manual', mix = d.type === 'mix', follow = d.type === 'follow', room = accounts().list.length < MAX_ACCOUNTS - 1, has = (f) => !manual && RULES[d.type].fields.includes(f);
   const pick = (attr, value, on, title, about) => `<button data-${attr}="${value}" aria-pressed="${on}"><span>${title}${about ? `<small>${about}</small>` : ''}</span></button>`;
   const won = (key, label) => `<label>${label}<span class="amount"><input type="text" data-draft="${key}" data-won inputmode="numeric" autocomplete="off" value="${d[key]}"><output>${wonWords(digits(d[key]))}</output></span></label>`;
   const percent = (key, label) => `<label>${label}<input type="text" data-draft="${key}" data-decimal inputmode="decimal" autocomplete="off" value="${d[key]}"></label>`;
@@ -426,7 +442,8 @@ function accountForm() {
     ${won('start', '시작 금액 (원)')}
     <label>전략</label><div class="found rules">${Object.entries(RULES).map(([k, r]) => pick('rule', k, d.type === k, r.name, r.about)).join('')}${pick('rule', 'manual', manual, '직접 매매', '자동매매 없이 내가 직접 사고팔아요.')}</div>
     ${mix ? mixFields(d) : ''}
-    ${manual || (mix && d.assets.length >= MAX_ASSETS) ? '' : !mix && d.code ? `<label>종목</label><div class="card row pick"><b>${esc(book(d.market)?.get(d.code)?.name ?? d.code)}</b><button class="small" data-act="otherStock">바꾸기</button></div>`
+    ${follow ? `${room ? `<label class="check"><input type="checkbox" data-twin${d.twin ? ' checked' : ''}>비교 계좌도 함께 만들기<small>같은 돈으로 미국 S&amp;P500 ETF(SPY)를 사서 그대로 둬요.</small></label>` : ''}<h2>고른 회사</h2>${pickCards(d.model)}` : ''}
+    ${manual || follow || (mix && d.assets.length >= MAX_ASSETS) ? '' : !mix && d.code ? `<label>종목</label><div class="card row pick"><b>${esc(book(d.market)?.get(d.code)?.name ?? d.code)}</b><button class="small" data-act="otherStock">바꾸기</button></div>`
       : `<div class="seg"><button data-market="KR" aria-pressed="${d.market === 'KR'}">국내</button><button data-market="US" aria-pressed="${d.market === 'US'}">미국</button></div>
         <label>${mix ? '종목 더하기' : '종목'}<input type="text" id="search" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="종목 이름이나 코드로 검색"></label><div id="found"></div>`}
     ${mix ? `<label>비율을 다시 맞출 때</label><div class="seg cycles">${Object.entries(CYCLES).map(([k, text]) => `<button data-cycle="${k}" aria-pressed="${d.cycle === k}">${text.replace('(3개월)', '')}</button>`).join('')}</div>` : ''}
@@ -440,7 +457,7 @@ function accountForm() {
     ${has('again') ? `<label class="check"><input type="checkbox" data-again${d.again ? ' checked' : ''}>판 뒤에 다시 사기</label>` : ''}
     <label>계좌 이름 (비우면 자동으로 정해요)<input type="text" data-draft="name" maxlength="20" autocomplete="off" value="${esc(d.name)}"></label>
     <div id="rule"></div>
-    ${manual ? '' : `<h2>지난 종가로 돌려보기</h2>${testForm(mix && d.assets.length ? d.assets.map((a) => stockOf(a).source ?? 'kr') : [book(d.market)?.get(d.code)?.source ?? (d.market === 'US' ? 'us' : 'kr')])}`}
+    ${manual ? '' : follow ? '<p class="sub">기업 분석은 지난 종가로 돌려볼 수 없어요. 지금 아는 실적으로 과거를 고르게 되기 때문이에요. 오늘부터 쌓이는 결과로 비교해요.</p>' : `<h2>지난 종가로 돌려보기</h2>${testForm(mix && d.assets.length ? d.assets.map((a) => stockOf(a).source ?? 'kr') : [book(d.market)?.get(d.code)?.source ?? (d.market === 'US' ? 'us' : 'kr')])}`}
     <button class="primary" data-act="createAccount">계좌 만들기</button><button class="wide" data-act="closeDraft">취소</button></div>`;
   showRule();
 }
@@ -450,11 +467,11 @@ function showRule() {
   if ($('#test')) $('#test').innerHTML = ''; // 값을 바꾸면 앞서 돌려 본 결과는 맞지 않는다.
   showLeft();
   let text = '', warn = false;
-  const mix = state.draft.type === 'mix';
-  if (mix ? state.draft.assets.length > 1 : state.draft.type !== 'manual' && state.draft.code) {
-    try { text = `${mix ? '' : `${esc(draftRule().name)} · `}${esc(describe(checkRule(draftRule())))}`; } catch (e) { if (!(e instanceof LedgerError)) throw e; text = esc(e.message); warn = true; }
+  const mix = state.draft.type === 'mix', follow = state.draft.type === 'follow';
+  if (follow || (mix ? state.draft.assets.length > 1 : state.draft.type !== 'manual' && state.draft.code)) {
+    try { text = `${mix || follow ? '' : `${esc(draftRule().name)} · `}${esc(describe(checkRule(draftRule())))}`; } catch (e) { if (!(e instanceof LedgerError)) throw e; text = esc(e.message); warn = true; }
   }
-  $('#rule').innerHTML = text && `<p class="note${warn ? ' warn' : ''}">${text}${warn ? '' : `<br><span class="sub">${state.draft.type === 'dca' ? '정한 날의 종가로 사요.' : mix ? '비율이 커진 종목을 먼저 팔고, 체결되면 그 돈으로 모자란 종목을 사요. 주문은 다음 거래일 종가로 체결돼요.' : '그날 종가를 보고 정하고, 다음 거래일 종가로 체결돼요.'} 앱을 안 열어도 다음에 열 때 밀린 날까지 계산해요.</span>`}</p>`;
+  $('#rule').innerHTML = text && `<p class="note${warn ? ' warn' : ''}">${text}${warn ? '' : `<br><span class="sub">${state.draft.type === 'dca' ? '정한 날의 종가로 사요.' : mix || follow ? '비율이 커진 종목을 먼저 팔고, 체결되면 그 돈으로 모자란 종목을 사요. 주문은 다음 거래일 종가로 체결돼요.' : '그날 종가를 보고 정하고, 다음 거래일 종가로 체결돼요.'} 앱을 안 열어도 다음에 열 때 밀린 날까지 계산해요.</span>`}</p>`;
 }
 
 // 돌려볼 기간. 고르지 않으면 할 수 있는 가장 긴 기간이다.
@@ -794,17 +811,23 @@ const actions = {
     if (d.busy) return;
     d.busy = true;
     try {
-      let ledger = open(digits(d.start)), name = d.name.trim();
+      let ledger = open(digits(d.start)), name = d.name.trim(), twin = null;
       if (d.type === 'manual') name ||= '직접 매매';
       else {
         const rule = checkRule(draftRule());
         ledger = startAuto(ledger, rule, ...await autoData(rule), loadRates());
-        name ||= RULES[rule.type].name;
+        name ||= rule.model ? MODELS[rule.model].name : RULES[rule.type].name;
+        if (rule.model && d.twin && accounts().list.length < MAX_ACCOUNTS - 1) {
+          const spy = checkRule({ type: 'hold', code: 'SPY', name: book('US')?.get('SPY')?.name, market: 'US', source: 'us' });
+          twin = startAuto(open(digits(d.start)), spy, ...await autoData(spy), loadRates());
+        }
       }
       if (state.draft !== d) return; // 받는 사이에 취소했다.
       const { list } = accounts(), id = String(1 + Math.max(...list.map((a) => Number(a.id))));
+      const added = [{ id, name }];
       save(ledger, id);
-      saveAccounts({ current: id, list: [...list, { id, name }] });
+      if (twin) { const next = String(Number(id) + 1); save(twin, next); added.push({ id: next, name: 'S&P500 그대로 두기' }); }
+      saveAccounts({ current: id, list: [...list, ...added] });
       Object.assign(state, { draft: null, buyCode: null, sellCode: null });
       navigator.storage?.persist?.();
       render();
@@ -812,7 +835,7 @@ const actions = {
     } finally { d.busy = false; }
   },
   async toggleAuto() {
-    const { current } = accounts(), { on, rule } = load().auto;
+    const { current } = accounts(), { on } = load().auto, rule = freshRule(load().auto.rule);
     if (on) save(stopAuto(load()));
     else {
       const data = await autoData(rule);
@@ -880,6 +903,7 @@ document.addEventListener('input', (e) => {
 
 document.addEventListener('change', (e) => {
   const t = e.target;
+  if ('twin' in t.dataset) state.draft.twin = t.checked;
   if ('again' in t.dataset) { state.draft.again = t.checked; showRule(); }
   if (t.id === 'rbought') { const code = state.edit.code; loadPays([formHolding()]).then(() => { if (state.edit?.code === code) preview(); }); }
   if (t.dataset.period) { state.period = { ...testPeriod(testSources()), [t.dataset.period]: t.value }; showPeriod(); }
@@ -914,7 +938,7 @@ async function updateApp() {
   sessionStorage.setItem('updated-to', latest.version);
   await (await navigator.serviceWorker?.getRegistration())?.update().catch(() => {});
   // 브라우저에 남은 예전 파일을 새 파일로 바꿔 놓고 다시 연다.
-  await Promise.all(['./', 'app.js', 'matrix.js', 'ledger.js', 'rates.js', 'real.js', 'auto.js', 'mix.js', 'accounts.js', 'style.css'].map((f) => fetch(f, { cache: 'reload' }).catch(() => {})));
+  await Promise.all(['./', 'app.js', 'matrix.js', 'ledger.js', 'rates.js', 'real.js', 'auto.js', 'mix.js', 'follow.js', 'accounts.js', 'style.css'].map((f) => fetch(f, { cache: 'reload' }).catch(() => {})));
   location.reload();
   return true;
 }
