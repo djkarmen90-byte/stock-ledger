@@ -2,12 +2,12 @@
 
 [국내]
 
-FinanceDataReader의 DataReader(네이버)는 종가에 장 마감 뒤 거래가 섞여 공식 종가와 다릅니다.
+네이버의 날짜별 시세(read_market)는 종가에 장 마감 뒤 거래가 섞여 공식 종가와 다릅니다.
 그래서 종가는 FinanceDataReader 프로젝트가 올려 두는 거래소 자료에서 읽습니다.
-이 자료는 장중 값이거나 다른 날짜의 값일 때가 있어, DataReader의 거래일·시가·거래량으로 검증합니다.
+이 자료는 장중 값이거나 다른 날짜의 값일 때가 있어, 네이버의 거래일·시가·거래량으로 검증합니다.
 
 [국내 ETF]
-StockListing('ETF/KR')(네이버)로 전 종목을 한 번에 받습니다. 목록에 날짜가 없어서 DataReader의 날짜별 종가와
+StockListing('ETF/KR')(네이버)로 전 종목을 한 번에 받습니다. 목록에 날짜가 없어서 네이버의 날짜별 종가와
 맞춰 보고 어느 날의 종가인지 정합니다.
 
 [미국]
@@ -60,7 +60,16 @@ class MarketOpen(PriceError):
 
 
 def read_market(code, start):
-    return fdr.DataReader(code, start)
+    """네이버의 날짜별 시세. fdr.DataReader는 늘 6000일치를 달라고 해서 네이버가 거절한다(403)."""
+    r = requests.get("https://fchart.stock.naver.com/sise.nhn", timeout=20, headers={"User-Agent": "Mozilla/5.0"},
+                     params={"symbol": code, "timeframe": "day", "count": 60, "requestType": 0})
+    r.raise_for_status()
+    rows = [item.split("|") for item in re.findall(r'<item data="(.*?)"', r.text)]
+    if not rows:
+        raise ValueError(f"{code}: 날짜별 시세가 비어 있어요.")
+    df = pd.DataFrame(rows, columns=["Date", "Open", "High", "Low", "Close", "Volume"])
+    df = df.set_index(pd.to_datetime(df.pop("Date"), format="%Y%m%d")).astype(int).sort_index()
+    return df.loc[start:]
 
 
 def read_krx(day):
